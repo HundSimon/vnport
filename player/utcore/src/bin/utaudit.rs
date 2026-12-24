@@ -45,10 +45,10 @@ fn main() {
     let seen = audit::take();
 
     // Inventory: per command, rows and how many have each argument filled in.
-    let mut cmds: BTreeMap<&str, (usize, [usize; 6], usize, usize)> = BTreeMap::new();
+    let mut cmds: BTreeMap<String, (usize, [usize; 6], usize, usize)> = BTreeMap::new();
     let mut unrun = 0;
     for (i, r) in e.scen.rows.iter().enumerate() {
-        let c = cmds.entry(audit::cmd_key(&r.cmd)).or_default();
+        let c = cmds.entry(audit::cmd_key(&r.cmd).to_string()).or_default();
         c.0 += 1;
         for k in 0..6 {
             if !r.args[k].trim().is_empty() {

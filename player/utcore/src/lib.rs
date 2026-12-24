@@ -10,7 +10,9 @@ pub mod app;
 pub mod audit;
 pub mod engine;
 pub mod expr;
+mod kc;
 pub mod scenario;
+pub mod stage;
 pub mod text;
 pub mod ui;
 

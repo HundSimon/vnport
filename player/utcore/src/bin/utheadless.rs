@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Play every scenario of a pack without a screen and report problems.
 //!
-//! Usage: utheadless <game.pak>
+//! Usage: utheadless <game.pak> [part/parts]
+//! With `part/parts` it plays only that share of the labels (1/8, 2/8, ...).
 //! Starts at each sheet label, taps through pages, takes the first choice
 //! (and every other choice on later runs), and lists unknown commands,
 //! labels, textures and sounds.
@@ -11,14 +12,23 @@ use utcore::{Engine, Wait};
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: utheadless <game.pak>");
-    let pak = lmcore::Pak::open_file(&path).expect("open pak");
+    let mut pak = lmcore::Pak::open_file(&path).expect("open pak");
+    let ui: serde_json::Value = pak.read("ui.json").and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let mut e = Engine::new(Box::new(pak)).expect("engine");
+    if let Some(m) = ui["objects"].as_object() {
+        e.add_objects(m.keys().map(|k| k.as_str()));
+    }
+    let share = std::env::args().nth(2).and_then(|a| {
+        let (i, n) = a.split_once('/')?;
+        Some((i.parse::<usize>().ok()?.max(1) - 1, n.parse::<usize>().ok()?.max(1)))
+    });
+    let (part, parts) = share.unwrap_or((0, 1));
     let mut starts: Vec<String> = e.scen.labels.keys().cloned().collect();
     starts.sort();
     let mut pages = 0usize;
     let mut stuck = BTreeSet::new();
     let mut pics = BTreeSet::new();
-    for (round, start) in starts.iter().enumerate() {
+    for (round, start) in starts.iter().enumerate().filter(|(i, _)| i % parts == part) {
         e.start(start);
         let mut steps = 0;
         let mut choice_round = round;
@@ -53,7 +63,8 @@ fn main() {
         }
     }
     let mut missing = 0;
-    for p in &pics {
+    // Prefabs and videos are not pictures.
+    for p in pics.iter().filter(|p| !p.starts_with("obj/") && !p.starts_with("vid/")) {
         let w = e.pic_size(p);
         if w.0 == 0.0 {
             missing += 1;

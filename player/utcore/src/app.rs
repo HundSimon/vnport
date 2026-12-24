@@ -66,18 +66,28 @@ pub struct App {
     pending_view: Option<(&'static str, bool)>,
     save_mode: bool,
     save_page: usize,
+    /// The button under the mouse.
+    hovered: Option<NodeId>,
     dialog: Option<(Dialog, NodeId)>,
     pending: Pending,
     choice_nodes: Vec<NodeId>,
     gui_orig: HashMap<NodeId, (bool, [f32; 2], [f32; 2])>,
-    hide_ui: bool,
+    pub(crate) hide_ui: bool,
     backlog_open: bool,
+    pub(crate) panels: crate::kc::Panels,
+    /// Prefabs that can stand on the stage, by picture key ("obj/...").
+    pub objects: HashMap<String, NodeId>,
+    /// The game blends in linear light (Unity's Linear colour space).
+    pub linear: bool,
     pub start_label: String,
     pub game_id: String,
     drag: Option<Drag>,
+    asked_name: bool,
     pub cg_view: Vec<String>,
     cg_index: usize,
     gallery_tab: usize,
+    gallery_page: usize,
+    gallery_pages: usize,
     pub blink: f32,
     lang_order: Vec<String>,
     pub title_fade: f32,
@@ -124,7 +134,25 @@ impl App {
             }
         }
         let ui = Ui::load(&uij, w, h);
-        let e = Engine::new(res)?;
+        let mut e = Engine::new(res)?;
+        // Wipe pictures belong to the effect manager and go by their own names.
+        for m in ui.nodes.iter().filter_map(|n| n.comps.iter().find(|c| c.kind == "AdvEffectManager")) {
+            for img in m.data["ruleTextureList"].as_array().into_iter().flatten().filter_map(|t| t["image"].as_str()) {
+                let name = img.split('#').next().unwrap_or(img).to_lowercase();
+                e.rules.insert(name, format!("ui/{img}.png"));
+            }
+        }
+        let mut objects = HashMap::new();
+        if let Some(m) = uij["objects"].as_object() {
+            e.add_objects(m.keys().map(|k| k.as_str()));
+            for (k, id) in m {
+                let id = id.as_str().map_or_else(|| id.to_string(), String::from);
+                if let Some(&n) = ui.by_src.get(&id) {
+                    objects.insert(format!("obj/{k}"), n);
+                }
+            }
+        }
+        let languages: Vec<String> = game["languages"].as_array().map(|a| a.iter().map(s).collect()).unwrap_or_default();
         let mut app = App {
             e,
             ui,
@@ -143,21 +171,28 @@ impl App {
             slots: BTreeMap::new(),
             save_mode: false,
             save_page: 0,
+            hovered: None,
             dialog: None,
             pending: Pending::None,
             choice_nodes: Vec::new(),
             gui_orig: HashMap::new(),
             hide_ui: false,
             backlog_open: false,
+            panels: Default::default(),
+            objects,
+            linear: game["linear"].as_bool().unwrap_or(true),
             desktop: false,
             start_label: "Start".into(),
             game_id: game["project"].as_str().unwrap_or("game").to_string(),
             drag: None,
+            asked_name: false,
             cg_view: Vec::new(),
             cg_index: 0,
             gallery_tab: 0,
+            gallery_page: 0,
+            gallery_pages: 1,
             blink: 0.0,
-            lang_order: vec![
+            lang_order: if !languages.is_empty() { languages } else { vec![
                 "English".into(),
                 "Japanese".into(),
                 "ChineseSimplified".into(),
@@ -166,7 +201,7 @@ impl App {
                 "Thai".into(),
                 "Spanish".into(),
                 "Swedish".into(),
-            ],
+            ] },
             title_fade: 0.0,
         };
         app.setup();
@@ -182,6 +217,7 @@ impl App {
             "UtageUguiGallery",
             "UtageUguiCgGalleryViewer",
             "UtageUguiLoadWaitTMP",
+            "UtageUguiLoadWait",
             "UtageUguiBoot",
         ] {
             if let Some(n) = self.ui.find_comp(kind) {
@@ -232,25 +268,27 @@ impl App {
             stack.extend(self.ui.nodes[n].children.clone());
         }
         // Things that only make sense on the desktop original.
-        for name in [
+        let hidden = [
             "UpdateGame",
             "DebugMenu",
             "InputField (Legacy)",
+            "InputField",
             "InputField_Name",
             "Indicator",
             "GuideMessage",
             "PlayerPrefsDelete",
+            "Achivement_Reset",
             "Quit",
             "TitleFadeImage",
             "RecieveMessageSample_TMP",
-        ] {
-            while let Some(n) = self.find_live(name) {
+        ];
+        for n in 0..self.ui.nodes.len() {
+            // A quit button with its own yes/no window works anywhere.
+            if hidden.contains(&self.ui.nodes[n].name.as_str()) && !self.ui.has(n, "QuitButton") {
                 self.ui.nodes[n].active = false;
-                if !self.ui.nodes[n].active {
-                    break;
-                }
             }
         }
+        self.setup_panels();
         if let Some(b) = self.backlog_root() {
             self.ui.nodes[b].active = false;
         }
@@ -266,7 +304,7 @@ impl App {
             }
         }
         if let Some(bl) = self.backlog_root() {
-            for n in self.ui.descendants_with(bl, "AdvUguiBacklogTMP") {
+            for n in self.backlog_items(bl) {
                 self.ui.nodes[n].active = false;
             }
         }
@@ -279,8 +317,32 @@ impl App {
     fn backlog_root(&self) -> Option<NodeId> {
         (0..self.ui.nodes.len()).find(|&n| {
             let nd = &self.ui.nodes[n];
-            !nd.dead && nd.name == "BackLog" && !self.ui.has(n, "Button") && !self.ui.descendants_with(n, "AdvUguiBacklogTMP").is_empty()
+            !nd.dead && nd.name == "BackLog" && !self.ui.has(n, "Button") && !self.backlog_items(n).is_empty()
         })
+    }
+
+    fn backlog_items(&self, root: NodeId) -> Vec<NodeId> {
+        let v = self.ui.descendants_with(root, "AdvUguiBacklogTMP");
+        if v.is_empty() { self.ui.descendants_with(root, "AdvUguiBacklog") } else { v }
+    }
+
+    /// The text part a component names: TextMeshPro's field first, then the older one.
+    fn text_ref(&self, d: &Value, fields: &[&str]) -> Option<NodeId> {
+        fields.iter().find_map(|f| self.ui.ref_node(&d[*f]))
+    }
+
+    /// Show or hide a node a script may also have changed.
+    pub(crate) fn set_shown(&mut self, n: NodeId, on: bool) {
+        self.ui.nodes[n].active = on;
+        if let Some(o) = self.gui_orig.get_mut(&n) {
+            o.0 = on;
+        }
+    }
+
+    /// Remember a node as the scene has it before changing it for this frame.
+    pub(crate) fn keep_original(&mut self, n: NodeId) {
+        let node = &self.ui.nodes[n];
+        self.gui_orig.entry(n).or_insert((node.active, node.rect.size, node.rect.apos));
     }
 
     /// A live copy of a prefab or template under `parent`.
@@ -292,33 +354,14 @@ impl App {
 
     /// Save slots on one page: as many grid cells as fit.
     fn slots_per_page(&self) -> usize {
-        let Some(v) = self.views.get("UtageUguiSaveLoad").copied() else { return SLOTS_PER_PAGE };
-        let grid = self
-            .ui
-            .comp(v, "UtageUguiSaveLoad")
+        self.views
+            .get("UtageUguiSaveLoad")
+            .and_then(|v| self.ui.comp(*v, "UtageUguiSaveLoad"))
             .and_then(|c| self.ui.ref_node(&c.data["gridPage"]))
             .and_then(|gp| self.ui.comp(gp, "UguiGridPage"))
-            .and_then(|g| self.ui.ref_node(&g.data["grid"]));
-        let Some(g) = grid else { return SLOTS_PER_PAGE };
-        let Some(c) = self.ui.comp(g, "GridLayoutGroup") else { return SLOTS_PER_PAGE };
-        let d = &c.data;
-        let h = self.ui.nodes[g].world.h.max(self.ui.nodes[g].rect.size[1]);
-        let pad = fnum(&d["m_Padding"]["m_Top"]) + fnum(&d["m_Padding"]["m_Bottom"]);
-        let (cy, sy) = (fnum(&d["m_CellSize"]["y"]), fnum(&d["m_Spacing"]["y"]));
-        let rows = (((h - pad + sy) / (cy + sy).max(1.0)).floor() as usize).max(1);
-        let cols = d["m_ConstraintCount"].as_u64().unwrap_or(2).max(1) as usize;
-        rows * cols
-    }
-
-    fn find_live(&self, name: &str) -> Option<NodeId> {
-        let mut stack: Vec<NodeId> = self.ui.roots.clone();
-        while let Some(n) = stack.pop() {
-            if self.ui.nodes[n].name == name && self.ui.nodes[n].active {
-                return Some(n);
-            }
-            stack.extend(self.ui.nodes[n].children.clone());
-        }
-        None
+            .and_then(|g| self.ui.ref_node(&g.data["grid"]))
+            .filter(|g| self.ui.has(*g, "GridLayoutGroup"))
+            .map_or(SLOTS_PER_PAGE, |g| self.grid_cells(g))
     }
 
     // ---- language ----
@@ -347,9 +390,12 @@ impl App {
     }
 
     fn apply_language(&mut self) {
-        let mut stack = self.ui.roots.clone();
         let mut sets = Vec::new();
-        while let Some(n) = stack.pop() {
+        // Every node, so that prefabs are ready for their copies.
+        for n in 0..self.ui.nodes.len() {
+            if self.ui.nodes[n].dead {
+                continue;
+            }
             for c in &self.ui.nodes[n].comps {
                 if c.kind == "UguiLocalize" {
                     let key = s(&c.data["key"]);
@@ -362,8 +408,18 @@ impl App {
                         sets.push((t, self.language_label()));
                     }
                 }
+                match c.kind.as_str() {
+                    "CurrentLanguage" => sets.push((n, self.lang_name().to_string())),
+                    "CardNumber" => sets.push((n, self.ui.nodes[n].name.clone())),
+                    "CardLocalize" => {
+                        let card = self.ui.nodes[n].parent.map(|p| self.ui.nodes[p].name.trim_end_matches("_Detail").to_string());
+                        if let Some(t) = card.and_then(|c| self.tr(&c)) {
+                            sets.push((n, t));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            stack.extend(self.ui.nodes[n].children.clone());
         }
         for (n, t) in sets {
             self.ui.set_text(n, &t);
@@ -395,7 +451,7 @@ impl App {
 
     fn language_label(&self) -> String {
         match self.lang_name() {
-            "Spanish" => "Spain-Spanish".into(),
+            "Spanish" if self.lang_order.iter().any(|l| l == "Swedish") => "Spain-Spanish".into(),
             "Swedish" => "Latin-Spanish".into(),
             l => l.to_string(),
         }
@@ -419,6 +475,7 @@ impl App {
             "UtageUguiSaveLoad" => self.refresh_saveload(),
             "UtageUguiGallery" => self.refresh_gallery(),
             "UtageUguiTitle" => {
+                self.refresh_title();
                 if let Some(t) = self.ui.find_comp("UtageUguiTitle") {
                     let bgm = self.ui.nodes[t].comps.iter().find(|c| c.kind == "UtageUguiTitle").map(|c| c.data["bgm"].clone());
                     if let Some(Value::Object(m)) = bgm {
@@ -460,8 +517,10 @@ impl App {
         self.open_view("UtageUguiMainGame");
     }
 
-    fn reset_game_ui(&mut self) {
+    pub(crate) fn reset_game_ui(&mut self) {
         self.clear_choices();
+        self.reset_panels();
+        self.asked_name = false;
         self.hide_ui = false;
         self.backlog_open = false;
         if let Some(b) = self.backlog_root() {
@@ -521,13 +580,19 @@ impl App {
                     self.to_title();
                 }
             }
-            if self.e.wait == Wait::NameInput && !self.requests.iter().any(|r| matches!(r, Request::TextInput { .. })) {
+            // Ask once: the frontend keeps what has been typed.
+            if self.e.wait != Wait::NameInput {
+                self.asked_name = false;
+            } else if !self.asked_name {
+                self.asked_name = true;
                 // The field starts empty; an empty entry keeps the default name.
-                self.requests.push(Request::TextInput { param: "player_name".into(), current: String::new() });
+                let param = self.e.messages.iter().rev().find(|m| m.0.starts_with("InputFi")).map(|m| m.1.clone()).filter(|p| !p.is_empty());
+                self.requests.push(Request::TextInput { param: param.unwrap_or_else(|| "player_name".into()), current: String::new() });
             }
         } else if !self.in_game() {
             self.e.update(dt);
         }
+        self.update_panels(dt);
         self.sync();
         self.ui.layout();
     }
@@ -574,6 +639,12 @@ impl App {
                     self.ui.set_text(nt, &nm);
                 }
             }
+            if name_root.is_none() {
+                if let Some(nt) = self.text_ref(&comp.data, &["nameTextPro", "nameText"]) {
+                    let nm = self.e.name.clone();
+                    self.ui.set_text(nt, &nm);
+                }
+            }
             for fi in self.ui.descendants_with(n, "AdvUguiMessageWindowFaceIcon") {
                 self.ui.nodes[fi].image = self.e.face.clone();
             }
@@ -605,6 +676,18 @@ impl App {
                 }
             }
         }
+        // Older scenes keep the menu buttons in the main screen.
+        if let Some(d) = self.ui.find_comp("UtageUguiMainGame").and_then(|m| self.ui.comp(m, "UtageUguiMainGame")).map(|c| c.data.clone()) {
+            if let Some(b) = self.ui.ref_node(&d["buttons"]) {
+                self.ui.nodes[b].active = in_game && self.e.menu_on && !self.hide_ui && !self.backlog_open;
+                let (auto, skip) = (self.e.auto, self.e.skip);
+                for (f, on) in [("checkAuto", auto), ("checkSkip", skip)] {
+                    if let Some(t) = self.ui.ref_node(&d[f]) {
+                        self.set_toggle(t, on);
+                    }
+                }
+            }
+        }
         self.apply_gui_mods();
         // Choices.
         if in_game && self.e.wait == Wait::Choice {
@@ -631,10 +714,13 @@ impl App {
             return;
         }
         let mods = self.e.gui.clone();
+        // The scene lists what the script may change.
+        let list = self.ui.find_comp("AdvGuiManager").and_then(|m| self.ui.comp(m, "AdvGuiManager")).map(|c| &c.data["guiObjects"]);
+        let listed: Vec<NodeId> = list.and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|r| self.ui.ref_node(r)).collect()).unwrap_or_default();
         let roots: Vec<NodeId> = ["UtageUguiMenuButtons", "UtageUguiMainGame"].iter().filter_map(|k| self.ui.find_comp(k)).collect();
         for (name, m) in mods {
-            let mut targets = Vec::new();
-            for &r in &roots {
+            let mut targets: Vec<NodeId> = listed.iter().copied().filter(|&n| self.ui.nodes[n].name == name).take(1).collect();
+            for &r in roots.iter().filter(|_| listed.is_empty()) {
                 if let Some(n) = self.ui.find_in(r, &name) {
                     targets.push(n);
                 }
@@ -659,6 +745,7 @@ impl App {
                 }
             }
         }
+        self.place_panels();
     }
 
     fn prefab(&self, name: &str) -> Option<NodeId> {
@@ -693,12 +780,17 @@ impl App {
                 .copied()
                 .or_else(|| self.ui.descendants_with(n, "UguiNovelText").first().copied())
                 .or_else(|| self.ui.descendants_with(n, "Text").first().copied());
-            if let Some(t) = text_node {
+            // A card names itself: its own text goes in a hidden label.
+            let hidden = self.ui.comp(n, "AdvUguiSelection").and_then(|c| self.ui.ref_node(&c.data["text"])).is_some_and(|l| !self.ui.nodes[l].active);
+            let named = |t: NodeId| hidden && self.ui.comp(t, "UguiLocalize").is_some_and(|c| self.tr(&s(&c.data["key"])).is_some());
+            if let Some(t) = text_node.filter(|&t| !named(t)) {
                 let plain = crate::text::plain(&crate::text::parse(&ch.text, &self.e.params));
                 self.ui.set_text(t, &plain);
             }
             self.choice_nodes.push(n);
+            self.fade_in(n);
         }
+        self.refresh_changers();
         self.pending = Pending::Choices(choices.len());
     }
 
@@ -709,7 +801,7 @@ impl App {
         self.pending = Pending::None;
     }
 
-    fn set_toggle(&mut self, n: NodeId, on: bool) {
+    pub(crate) fn set_toggle(&mut self, n: NodeId, on: bool) {
         let Some(i) = self.ui.nodes[n].comps.iter().position(|c| c.kind == "Toggle") else { return };
         let graphic = self.ui.nodes[n].comps[i].data["graphic"].clone();
         if let Some(obj) = self.ui.nodes[n].comps[i].data.as_object_mut() {
@@ -759,6 +851,9 @@ impl App {
 
     pub fn press(&mut self, x: f32, y: f32) {
         self.drag = None;
+        if !self.on_screen(x, y) {
+            return;
+        }
         if let Some(n) = self.ui.hit(x, y, &["Slider"]) {
             if self.interactable(n) {
                 self.drag = Some(Drag::Slider(n));
@@ -817,6 +912,43 @@ impl App {
         self.ui.nodes[n].comps.iter().all(|c| c.data["m_Interactable"].as_i64() != Some(0))
     }
 
+    /// The sound a button makes when clicked, or when the pointer reaches it.
+    fn button_sound(&self, n: NodeId, which: &str) -> Option<String> {
+        let c = self.ui.nodes[n].comps.iter().find(|c| c.enabled && c.kind == "UguiButtonSe")?;
+        c.data[which]["clip"].as_str().map(|k| format!("ui/{k}.ogg"))
+    }
+
+    fn play_ui(&mut self, file: Option<String>) {
+        if let Some(file) = file {
+            self.e.audio.push(crate::AudioCmd::Play { ch: "se".into(), file, volume: 1.0, looped: false, fade_in: 0.0, fade_out: 0.0 });
+        }
+    }
+
+    /// The mouse moved with no button held.
+    pub fn hover(&mut self, x: f32, y: f32) {
+        let n = self.ui.hit(x, y, &Self::CLICKABLE).filter(|&n| self.on_screen(x, y) && !self.hide_ui && self.interactable(n));
+        if n != self.hovered {
+            self.hovered = n;
+            let file = n.and_then(|n| self.button_sound(n, "highlited"));
+            self.play_ui(file);
+        }
+    }
+
+    fn on_screen(&self, x: f32, y: f32) -> bool {
+        (0.0..self.ui.width).contains(&x) && (0.0..self.ui.height).contains(&y)
+    }
+
+    /// The button at a point. A finger is less exact than a mouse, so on a
+    /// phone's menu pages a near miss counts too.
+    fn button_at(&self, x: f32, y: f32) -> Option<NodeId> {
+        let at = |dx: f32, dy: f32| self.ui.hit(x + dx, y + dy, &Self::CLICKABLE).filter(|&n| self.interactable(n));
+        let exact = at(0.0, 0.0);
+        if exact.is_some() || self.desktop || self.in_game() {
+            return exact;
+        }
+        [15.0, 30.0].iter().find_map(|&d| at(0.0, d).or_else(|| at(0.0, -d)).or_else(|| at(d, 0.0)).or_else(|| at(-d, 0.0)))
+    }
+
     /// A tap (press and release without dragging).
     pub fn click(&mut self, x: f32, y: f32) {
         if let Some(Drag::Scroll { moved, .. }) = self.drag {
@@ -838,11 +970,22 @@ impl App {
             self.next_cg();
             return;
         }
-        if let Some(n) = self.ui.hit(x, y, &Self::CLICKABLE) {
-            if self.interactable(n) {
-                self.activate(n);
-                return;
+        // The bars beside the picture hold no buttons, but still turn the page.
+        if !self.on_screen(x, y) {
+            if self.in_game() && !self.backlog_open && self.dialog.is_none() && self.cover().is_none() {
+                self.e.tap();
             }
+            return;
+        }
+        if let (None, Some(panel)) = (&self.dialog, self.cover()) {
+            if let Some(n) = self.ui.hit_in(panel, x, y, &Self::CLICKABLE).filter(|&n| n != panel && self.interactable(n)) {
+                self.activate(n);
+            }
+            return;
+        }
+        if let Some(n) = self.button_at(x, y) {
+            self.activate(n);
+            return;
         }
         if self.in_game() && !self.backlog_open && self.dialog.is_none() {
             self.e.tap();
@@ -864,6 +1007,9 @@ impl App {
             self.hide_ui = false;
             return;
         }
+        if self.close_panels() {
+            return;
+        }
         match self.view.as_str() {
             "UtageUguiTitle" => self.open_dialog(Dialog::ExitGame),
             "UtageUguiMainGame" => self.open_view("UtageUguiConfig"),
@@ -872,13 +1018,27 @@ impl App {
         }
     }
 
-    fn activate(&mut self, n: NodeId) {
+    pub fn activate(&mut self, n: NodeId) {
+        let sound = self.button_sound(n, "clicked");
+        self.run_button(n);
+        // After its action: starting or leaving a game stops the sounds before it.
+        self.play_ui(sound);
+    }
+
+    fn run_button(&mut self, n: NodeId) {
         let comps = self.ui.nodes[n].comps.clone();
         // Choice buttons.
-        if let Some(i) = self.choice_nodes.iter().position(|&c| c == n) {
+        let mut up = Some(n);
+        while let Some(i) = up.filter(|i| !self.choice_nodes.contains(i)) {
+            up = self.ui.nodes[i].parent;
+        }
+        if let Some(i) = up.and_then(|n| self.choice_nodes.iter().position(|&c| c == n)) {
             self.clear_choices();
             self.auto_save();
             self.e.choose(i);
+            return;
+        }
+        if self.ui.has(n, "Button") && self.card_click(n) {
             return;
         }
         for c in &comps {
@@ -886,7 +1046,9 @@ impl App {
                 "Button" => {
                     let calls = c.data["m_OnClick"].clone();
                     self.run_calls(&calls, n, Value::Null);
-                    self.item_click(n);
+                    if !self.shift_page(n) {
+                        self.item_click(n);
+                    }
                 }
                 "Toggle" => {
                     let on = if c.data["m_Group"].is_null() { !self.toggle_on(n) } else { true };
@@ -898,6 +1060,9 @@ impl App {
                     let calls = c.data["onValueChanged"].clone();
                     self.run_calls(&calls, n, Value::from(on));
                     self.toggle_index_changed(n);
+                    if self.ui.nodes[n].name.contains("page:") {
+                        self.item_click(n);
+                    }
                 }
                 _ => {}
             }
@@ -959,7 +1124,12 @@ impl App {
     pub fn call(&mut self, kind: &str, method: &str, arg: Value, node: NodeId) {
         let f = arg.as_f64().unwrap_or(0.0) as f32;
         let b = arg.as_bool().unwrap_or(f != 0.0);
+        if self.panel_call(kind, method, &arg, node) {
+            return;
+        }
         match (kind, method) {
+            // A call on the node itself, not on a component.
+            ("", "SetActive") => self.ui.nodes[node].active = b,
             ("UtageUguiTitle", "OnTapStart") => {
                 let l = self.start_label.clone();
                 self.start_game(&l);
@@ -985,19 +1155,19 @@ impl App {
             (_, "OnTapGallery") => self.open_view("UtageUguiGallery"),
             ("UtageUguiMainGame", "OnTapQSave") => self.save_to(0),
             ("UtageUguiMainGame", "OnTapQLoad") => self.load_from(0),
-            ("UtageUguiMenuButtons", "OnTapAuto") => {
+            ("UtageUguiMenuButtons" | "UtageUguiMainGame", "OnTapAuto") => {
                 self.e.auto = b || !self.e.auto && arg.is_null();
                 if self.e.auto {
                     self.e.skip = false;
                 }
             }
-            ("UtageUguiMenuButtons", "OnTapSkip") => {
+            ("UtageUguiMenuButtons" | "UtageUguiMainGame", "OnTapSkip") => {
                 self.e.skip = b || !self.e.skip && arg.is_null();
                 if self.e.skip {
                     self.e.auto = false;
                 }
             }
-            ("UtageUguiMenuButtons", "OnTapBackLog") => self.open_backlog(),
+            (_, "OnTapBackLog") => self.open_backlog(),
             (_, "OnTapCloseWindow") => self.hide_ui = true,
             ("AdvUguiManager", "OnPointerDown") => {
                 if self.in_game() {
@@ -1019,9 +1189,10 @@ impl App {
             }
             ("UtageUguiGallery", "OnTabIndexChanged") => {
                 self.gallery_tab = arg.as_i64().unwrap_or(0) as usize;
+                self.gallery_page = 0;
                 self.refresh_gallery();
             }
-            ("UtageUguiGallery", "OnTapBack") | ("UtageUguiSaveLoad", "OnTapBack") | ("0", "OnTapBack") => self.back_view(),
+            ("UtageUguiGallery", "OnTapBack") | ("UtageUguiSaveLoad", "OnTapBack") => self.back_view(),
             (_, "OnTapBack") | (_, "Back") => {
                 if self.backlog_open {
                     self.close_backlog();
@@ -1079,10 +1250,10 @@ impl App {
             }
             let yes = self.tr("Yes").unwrap_or_else(|| "Yes".into());
             let no = self.tr("No").unwrap_or_else(|| "No".into());
-            if let Some(t) = self.ui.ref_node(&c.data["button1TextTmp"]) {
+            if let Some(t) = self.text_ref(&c.data, &["button1TextTmp", "button1Text"]) {
                 self.ui.set_text(t, &yes);
             }
-            if let Some(t) = self.ui.ref_node(&c.data["button2TextTmp"]) {
+            if let Some(t) = self.text_ref(&c.data, &["button2TextTmp", "button2Text"]) {
                 self.ui.set_text(t, &no);
             }
         }
@@ -1178,19 +1349,33 @@ impl App {
         }
         // Desktop-only options.
         for (k, t, v) in [("checkFullscreenRoot", "checkFullscreen", sy.fullscreen), ("checkMouseWheelRoot", "checkMouseWheel", sy.mouse_wheel)] {
-            if let Some(r) = self.ui.ref_node(&c.data[k]) {
-                self.ui.nodes[r].active = self.desktop;
+            let toggle = self.ui.ref_node(&c.data[t]);
+            // On a phone they go; elsewhere the game's own layout decides.
+            if let Some(r) = self.ui.ref_node(&c.data[k]).or(toggle).filter(|_| !self.desktop) {
+                self.ui.nodes[r].active = false;
             }
-            if let Some(t) = self.ui.ref_node(&c.data[t]) {
+            if let Some(t) = toggle {
                 self.set_toggle(t, v);
             }
         }
+        if !self.desktop {
+            for d in self.ui.descendants_with(n, "ResolutionDropdown") {
+                // Its label is a sibling: hide the line that holds both.
+                let line = self.ui.nodes[d].parent.unwrap_or(d);
+                self.ui.nodes[line].active = false;
+            }
+        }
+        self.refresh_switches();
         // Language toggles reflect the current language.
         self.apply_language();
         // Open on the first tab.
         let groups = self.ui.descendants_with(n, "UguiToggleGroupIndexed");
         for g in groups {
             let first = self.ui.comp(g, "UguiToggleGroupIndexed").and_then(|c| c.data["toggles"].as_array().and_then(|a| a.first().cloned()));
+            // Hidden tabs never start, and leave every panel in view.
+            if !self.ui.nodes[g].active {
+                continue;
+            }
             if let Some(t) = first.and_then(|t| self.ui.ref_node(&t)) {
                 self.toggle_index_changed(t);
             }
@@ -1206,28 +1391,41 @@ impl App {
         }
         self.backlog_open = true;
         self.ui.nodes[bl].active = true;
-        let Some(tpl) = self.ui.descendants_with(bl, "AdvUguiBacklogTMP").first().copied() else { return };
-        let Some(content) = self.ui.nodes[tpl].parent else { return };
+        // The list makes its items from its own prefab; the item in the scene
+        // is only a sample, used when there is no prefab.
+        let list = self
+            .ui
+            .comp(bl, "AdvUguiBacklogManager")
+            .and_then(|c| self.ui.ref_node(&c.data["listView"]))
+            .and_then(|l| Some((self.ui.comp(l, "UguiListView")?.data.clone(), self.ui.comp(l, "ScrollRect")?.data.clone())))
+            .and_then(|(v, r)| Some((self.ui.ref_node(&v["itemPrefab"])?, self.ui.ref_node(&r["m_Content"])?)));
+        let sample = || {
+            let t = self.backlog_items(bl).first().copied()?;
+            Some((t, self.ui.nodes[t].parent?))
+        };
+        let Some((tpl, content)) = list.or_else(sample) else { return };
         // Remove earlier copies (keep the template).
         let old: Vec<NodeId> = self.ui.nodes[content].children.iter().copied().filter(|&c| c != tpl).collect();
         for o in old {
             self.ui.remove(o);
         }
-        self.ui.nodes[tpl].active = false;
+        if self.ui.nodes[tpl].parent == Some(content) {
+            self.ui.nodes[tpl].active = false;
+        }
         // Newest first: the list's align group stacks from the bottom
         // (direction 1), so the newest entry ends up at the bottom.
         let logs: Vec<(String, String)> = self.e.backlog.iter().rev().map(|l| (l.name.clone(), l.text.clone())).collect();
         for (name, text) in logs {
             let n = self.spawn(tpl, content);
-            let c = self.ui.comp(n, "AdvUguiBacklogTMP").cloned();
+            let c = self.ui.nodes[n].comps.iter().find(|c| c.kind.starts_with("AdvUguiBacklog")).cloned();
             if let Some(c) = c {
-                if let Some(t) = self.ui.ref_node(&c.data["textMeshProLogText"]) {
+                if let Some(t) = self.text_ref(&c.data, &["textMeshProLogText", "text"]) {
                     self.ui.set_text(t, &text);
                 }
                 if let Some(r) = self.ui.ref_node(&c.data["characterNameRoot"]) {
                     self.ui.nodes[r].active = !name.is_empty();
                 }
-                if let Some(t) = self.ui.ref_node(&c.data["textMeshProCharacterName"]) {
+                if let Some(t) = self.text_ref(&c.data, &["textMeshProCharacterName", "characterName"]) {
                     self.ui.set_text(t, &name);
                 }
                 if let Some(s) = self.ui.ref_node(&c.data["soundIcon"]) {
@@ -1300,18 +1498,22 @@ impl App {
         for slot in first..first + per {
             let n = self.spawn(item, grid);
             self.ui.nodes[n].name = format!("slot:{slot}");
-            let ic = self.ui.comp(n, "UtageUguiSaveLoadItemTMP").cloned();
+            let ic = self.ui.nodes[n].comps.iter().find(|c| c.kind.starts_with("UtageUguiSaveLoadItem")).cloned();
             if let Some(ic) = ic {
                 let snap = self.slots.get(&slot).cloned();
-                if let Some(t) = self.ui.ref_node(&ic.data["noTmp"]) {
-                    let label = if slot == 0 { s(&ic.data["formatNoAuto"]) } else { s(&ic.data["formatNo"]).replace("{0}", &slot.to_string()) };
+                if let Some(t) = self.text_ref(&ic.data, &["noTmp", "no"]) {
+                    let label = match (slot, ic.data["formatNo"].as_str()) {
+                        (0, Some(_)) => s(&ic.data["formatNoAuto"]),
+                        (0, None) => "Auto".into(),
+                        (_, f) => f.unwrap_or("No.{0}").replace("{0}", &format!("{slot}")),
+                    };
                     self.ui.set_text(t, &label);
                 }
-                if let Some(t) = self.ui.ref_node(&ic.data["textTmp"]) {
+                if let Some(t) = self.text_ref(&ic.data, &["textTmp", "text"]) {
                     let txt = snap.as_ref().map(|s| s.text.clone()).unwrap_or_else(|| s(&ic.data["textEmpty"]));
                     self.ui.set_text(t, &txt);
                 }
-                if let Some(t) = self.ui.ref_node(&ic.data["dateTmp"]) {
+                if let Some(t) = self.text_ref(&ic.data, &["dateTmp", "date"]) {
                     let d = snap.as_ref().map(|s| s.date.clone()).unwrap_or_default();
                     self.ui.set_text(t, &d);
                 }
@@ -1332,12 +1534,42 @@ impl App {
             for p in 0..PAGES {
                 let b = self.spawn(btn, row);
                 self.ui.nodes[b].name = format!("page:{p}");
-                for t in self.ui.descendants_with(b, "TextMeshProUGUI") {
+                for t in self.ui.descendants_with(b, "TextMeshProUGUI").into_iter().chain(self.ui.descendants_with(b, "Text")) {
                     self.ui.set_text(t, &format!("{}", p + 1));
                 }
                 self.set_toggle(b, p == self.save_page);
             }
         }
+    }
+
+    /// The arrows beside a row of page buttons.
+    fn shift_page(&mut self, n: NodeId) -> bool {
+        let mut step = None;
+        for g in (0..self.ui.nodes.len()).filter(|&g| !self.ui.nodes[g].dead && self.ui.visible(g)) {
+            let Some(c) = self.ui.comp(g, "UguiToggleGroupIndexed") else { continue };
+            let at = |k: &str| self.ui.ref_node(&c.data[k]) == Some(n);
+            step = ["shiftLeftButton", "shiftRightButton", "jumpLeftEdgeButton", "jumpRightEdgeButton"].iter().position(|k| at(k));
+            if step.is_some() {
+                break;
+            }
+        }
+        let Some(step) = step else { return false };
+        let saves = self.view == "UtageUguiSaveLoad";
+        let (cur, count) = if saves { (self.save_page, PAGES) } else { (self.gallery_page, self.gallery_pages.max(1)) };
+        let next = match step {
+            0 => (cur + count - 1) % count,
+            1 => (cur + 1) % count,
+            2 => 0,
+            _ => count - 1,
+        };
+        if saves {
+            self.save_page = next;
+            self.refresh_saveload();
+        } else {
+            self.gallery_page = next;
+            self.refresh_gallery();
+        }
+        true
     }
 
     /// Clicks on generated items (save slots, page buttons, gallery items).
@@ -1362,6 +1594,11 @@ impl App {
             if let Some(p) = name.strip_prefix("page:").and_then(|x| x.parse::<usize>().ok()) {
                 self.save_page = p;
                 self.refresh_saveload();
+                return;
+            }
+            if let Some(p) = name.strip_prefix("gpage:").and_then(|x| x.parse::<usize>().ok()) {
+                self.gallery_page = p;
+                self.refresh_gallery();
                 return;
             }
             if let Some(label) = name.strip_prefix("cg:") {
@@ -1414,7 +1651,68 @@ impl App {
         }
     }
 
-    fn category_items(&mut self, panel: NodeId) -> Option<(NodeId, NodeId)> {
+    /// Cells of a grid that fit in its area.
+    fn grid_cells(&self, grid: NodeId) -> usize {
+        let Some(d) = self.ui.comp(grid, "GridLayoutGroup").map(|c| &c.data) else { return 1 };
+        // The view may not be laid out yet: add up the anchors.
+        let (mut w, mut h, mut at) = (0.0, 0.0, Some(grid));
+        while let Some(n) = at {
+            let r = &self.ui.nodes[n].rect;
+            if self.ui.has(n, "Canvas") {
+                w += self.ui.width;
+                h += self.ui.height;
+                break;
+            }
+            w += r.size[0];
+            h += r.size[1];
+            at = self.ui.nodes[n].parent.filter(|_| r.amin == [0.0; 2] && r.amax == [1.0; 2]);
+        }
+        let fit = |cell: f32, size: f32, gap: f32| (((size + gap) / (cell + gap).max(1.0)).floor() as usize).max(1);
+        let mut cols = fit(fnum(&d["m_CellSize"]["x"]), w, fnum(&d["m_Spacing"]["x"]));
+        let mut rows = fit(fnum(&d["m_CellSize"]["y"]), h, fnum(&d["m_Spacing"]["y"]));
+        let max = d["m_ConstraintCount"].as_u64().unwrap_or(1).max(1) as usize;
+        match d["m_Constraint"].as_i64() {
+            Some(1) => cols = cols.min(max),
+            Some(2) => rows = rows.min(max),
+            _ => {}
+        }
+        cols * rows
+    }
+
+    /// The grid of a gallery and its item prefab, emptied for new items, and
+    /// which of the `total` items are on the page shown.
+    fn category_items(&mut self, panel: NodeId, total: usize) -> Option<(NodeId, NodeId, std::ops::Range<usize>)> {
+        // Older galleries page through their items.
+        if let Some(c) = self.ui.comp(panel, "UguiCategoryGridPage").cloned() {
+            if let Some(tabs) = self.ui.ref_node(&c.data["categoryAlignGroup"]) {
+                self.ui.clear_children(tabs);
+            }
+            let gp = self.ui.ref_node(&c.data["gridPage"])?;
+            let g = self.ui.comp(gp, "UguiGridPage")?.clone();
+            let grid = self.ui.ref_node(&g.data["grid"])?;
+            let prefab = self.ui.ref_node(&g.data["itemPrefab"])?;
+            self.ui.clear_children(grid);
+            let per = self.grid_cells(grid);
+            self.gallery_pages = total.div_ceil(per).max(1);
+            self.gallery_page = self.gallery_page.min(self.gallery_pages - 1);
+            let page = self.gallery_page;
+            if let (Some(row), Some(btn)) = (self.ui.ref_node(&g.data["pageCarouselAlignGroup"]), self.ui.ref_node(&g.data["pageCarouselPrefab"])) {
+                self.ui.clear_children(row);
+                let buttons = if self.gallery_pages > 1 { self.gallery_pages } else { 0 };
+                for p in 0..buttons {
+                    let b = self.spawn(btn, row);
+                    self.ui.nodes[b].name = format!("gpage:{p}");
+                    self.set_toggle(b, p == page);
+                }
+            }
+            let group = self.ui.ref_node(&g.data["pageCarouselToggles"]).and_then(|t| self.ui.comp(t, "UguiToggleGroupIndexed").cloned());
+            for k in ["shiftLeftButton", "shiftRightButton", "jumpLeftEdgeButton", "jumpRightEdgeButton"] {
+                if let Some(b) = group.as_ref().and_then(|c| self.ui.ref_node(&c.data[k])) {
+                    self.ui.nodes[b].active = self.gallery_pages > 1;
+                }
+            }
+            return Some((grid, prefab, page * per..((page + 1) * per).min(total)));
+        }
         let c = self.ui.comp(panel, "UguiCategoryPanel")?.clone();
         // One category: hide the category tabs.
         if let Some(rc) = self.ui.ref_node(&c.data["rootCategory"]) {
@@ -1423,7 +1721,7 @@ impl App {
         let root = self.ui.ref_node(&c.data["rootItems"])?;
         let prefab = self.ui.ref_node(&c.data["gridItemPrefab"])?;
         self.ui.clear_children(root);
-        Some((root, prefab))
+        Some((root, prefab, 0..total))
     }
 
     fn thumb(&self, file: &str) -> Option<String> {
@@ -1434,33 +1732,36 @@ impl App {
     }
 
     fn fill_cg(&mut self, v: NodeId) {
-        let Some((root, prefab)) = self.category_items(v) else { return };
-        let unknown = self.ui.nodes[prefab].comps.iter().find_map(|c| if c.kind == "RawImage" { c.data["m_Texture"]["image"].as_str().map(|s| format!("ui/{s}.png")) } else { None });
         // CG entries: Event textures, grouped by thumbnail.
         let mut groups: Vec<(String, Vec<String>)> = Vec::new();
         for label in self.e.scen.texture_order.clone() {
             let d = &self.e.scen.textures[&label];
-            if !d.kind.eq_ignore_ascii_case("Event") {
+            if !d.kind.eq_ignore_ascii_case("Event") || d.thumbnail.is_empty() {
                 continue;
             }
-            let key = if d.thumbnail.is_empty() { label.clone() } else { d.thumbnail.clone() };
+            let key = d.thumbnail.clone();
             match groups.iter_mut().find(|g| g.0 == key) {
                 Some(g) => g.1.push(label),
                 None => groups.push((key, vec![label])),
             }
         }
-        for (thumb, labels) in groups {
+        let Some((root, prefab, shown)) = self.category_items(v, groups.len()) else { return };
+        let unknown = self.ui.nodes[prefab].comps.iter().find_map(|c| if c.kind == "RawImage" { c.data["m_Texture"]["image"].as_str().map(|s| format!("ui/{s}.png")) } else { None });
+        for (thumb, labels) in groups.drain(shown) {
             let open = labels.iter().filter(|l| self.e.sys.cg.contains(*l)).count();
             let n = self.spawn(prefab, root);
             let first = labels.iter().find(|l| self.e.sys.cg.contains(*l)).cloned().unwrap_or_default();
             self.ui.nodes[n].name = if open > 0 { format!("cg:{first}") } else { "cg-locked".into() };
-            let comp = self.ui.comp(n, "UtageUguiCgGalleryItemTMP").cloned();
+            let comp = self.ui.nodes[n].comps.iter().find(|c| c.kind.starts_with("UtageUguiCgGalleryItem")).cloned();
             if let Some(c) = comp {
                 if let Some(t) = self.ui.ref_node(&c.data["texture"]) {
                     let img = if open > 0 { self.thumb(&thumb) } else { unknown.clone() };
                     self.ui.nodes[t].image = img;
+                    if open > 0 {
+                        self.ui.nodes[t].active = true;
+                    }
                 }
-                if let Some(t) = self.ui.ref_node(&c.data["countTmp"]) {
+                if let Some(t) = self.text_ref(&c.data, &["countTmp", "count"]) {
                     self.ui.set_text(t, &format!("{open}/{}", labels.len()));
                 }
             }
@@ -1504,23 +1805,27 @@ impl App {
     }
 
     fn fill_scenes(&mut self, v: NodeId) {
-        let Some((root, prefab)) = self.category_items(v) else { return };
+        let scenes = self.e.scen.scenes.clone();
+        let Some((root, prefab, shown)) = self.category_items(v, scenes.len()) else { return };
         let unknown = self.ui.nodes.iter().find_map(|n| {
             n.comps.iter().find_map(|c| c.data["m_Texture"]["image"].as_str().filter(|s| s.starts_with("ui_unknown_scene")).map(|s| format!("ui/{s}.png")))
         });
-        for sc in self.e.scen.scenes.clone() {
+        for sc in &scenes[shown] {
             let open = self.e.sys.scenes.contains(&sc.label);
             let n = self.spawn(prefab, root);
             self.ui.nodes[n].name = if open { format!("scene:{}", sc.label) } else { "scene-locked".into() };
-            let comp = self.ui.comp(n, "UtageUguiSceneGalleryItemTMP").cloned();
+            let comp = self.ui.nodes[n].comps.iter().find(|c| c.kind.starts_with("UtageUguiSceneGalleryItem")).cloned();
             if let Some(c) = comp {
                 if let Some(t) = self.ui.ref_node(&c.data["texture"]) {
                     let img = if open { self.thumb(&sc.thumbnail) } else { unknown.clone() };
                     self.ui.nodes[t].image = img;
+                    if open {
+                        self.ui.nodes[t].active = true;
+                    }
                 }
-                if let Some(t) = self.ui.ref_node(&c.data["titleTmp"]) {
+                if let Some(t) = self.text_ref(&c.data, &["titleTmp", "title"]) {
                     let title = sc.title.get(self.e.lang).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| sc.title[0].clone());
-                    self.ui.set_text(t, if open { &title } else { "？？？" });
+                    self.ui.set_text(t, if open { &title } else if c.data["titleTmp"].is_null() { "" } else { "？？？" });
                 }
             }
         }

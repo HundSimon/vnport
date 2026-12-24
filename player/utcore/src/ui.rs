@@ -77,12 +77,15 @@ pub struct Node {
     /// Runtime image override: a pak image key.
     pub image: Option<String>,
     pub tint: Option<[f32; 4]>,
-    /// Runtime position from the screen centre, y up (GuiPosition).
-    pub screen_pos: Option<[f32; 2]>,
+    /// Runtime position from the screen centre, y up (GuiPosition); an axis
+    /// left out stays where the layout puts it.
+    pub screen_pos: Option<[Option<f32>; 2]>,
     /// The node's (Rect)Transform id: references to it mean this node.
     pub tf: Option<String>,
     /// Accumulated transform scale (text and images inside scaled nodes).
     pub gscale: f32,
+    /// Mirrored left to right (a negative scale).
+    pub flip: bool,
     pub dead: bool,
 }
 
@@ -99,6 +102,16 @@ fn f2(v: &Value) -> [f32; 2] {
     match v.as_array() {
         Some(a) if a.len() >= 2 => [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32],
         _ => [0.0, 0.0],
+    }
+}
+
+/// Unity stores flags as numbers, but some exports have true and false.
+fn numbers(v: &Value) -> Value {
+    match v {
+        Value::Bool(b) => Value::from(*b as i64),
+        Value::Array(a) => Value::Array(a.iter().map(numbers).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), numbers(v))).collect()),
+        v => v.clone(),
     }
 }
 
@@ -207,7 +220,7 @@ impl Ui {
                                 v => v.to_string(),
                             },
                             enabled: flag(&c["enabled"]),
-                            data: c.clone(),
+                            data: numbers(c),
                         })
                         .collect()
                 })
@@ -229,6 +242,7 @@ impl Ui {
                 tint: None,
                 screen_pos: None,
                 gscale: 1.0,
+                flip: false,
                 tf: n["tf"].as_str().map(|s| s.to_string()).or_else(|| n["tf"].as_i64().map(|x| x.to_string())),
                 dead: false,
             });
@@ -549,13 +563,19 @@ impl Ui {
         } else if let Some([x, y]) = self.nodes[n].screen_pos {
             let r = place(&self.nodes[n].rect, parent);
             let p = self.nodes[n].rect.pivot;
-            Rect { x: self.width / 2.0 + x - r.w * p[0], y: self.height / 2.0 - y - r.h * (1.0 - p[1]), w: r.w, h: r.h }
+            Rect {
+                x: x.map_or(r.x, |x| self.width / 2.0 + x - r.w * p[0]),
+                y: y.map_or(r.y, |y| self.height / 2.0 - y - r.h * (1.0 - p[1])),
+                w: r.w,
+                h: r.h,
+            }
         } else {
             place(&self.nodes[n].rect, parent)
         };
         self.nodes[n].world = world;
         self.nodes[n].clip = clip;
         self.nodes[n].gscale = 1.0;
+        self.nodes[n].flip = false;
         let mut a = alpha;
         if let Some(cg) = self.comp(n, "CanvasGroup") {
             a *= cg.data["m_Alpha"].as_f64().unwrap_or(1.0) as f32;
@@ -611,6 +631,11 @@ impl Ui {
                 nd.clip = nd.clip.map(f);
             }
             nd.gscale *= s[1].abs();
+            if s[0] < 0.0 {
+                nd.flip = !nd.flip;
+                nd.world.x += nd.world.w;
+                nd.world.w = -nd.world.w;
+            }
             stack.extend(self.nodes[k].children.iter().copied());
         }
     }
@@ -618,6 +643,7 @@ impl Ui {
     fn layout_children_of(&mut self, n: NodeId, world: Rect, clip: Option<Rect>, alpha: f32) {
         self.nodes[n].clip = clip;
         self.nodes[n].gscale = 1.0;
+        self.nodes[n].flip = false;
         let mut a = alpha;
         if let Some(cg) = self.comp(n, "CanvasGroup") {
             a *= cg.data["m_Alpha"].as_f64().unwrap_or(1.0) as f32;
@@ -645,6 +671,25 @@ impl Ui {
             }
         }
         self.apply_scale(n);
+    }
+
+    /// Lay out a prefab on its own: its parent's centre is at `at`, and one
+    /// of its units is `unit` canvas units.
+    pub fn layout_alone(&mut self, n: NodeId, at: (f32, f32), unit: f32, alpha: f32) {
+        let r = &self.nodes[n].rect;
+        let ([dx, dy], [w, h]) = if r.plain { (r.pos, [0.0, 0.0]) } else { (r.apos, r.size) };
+        let world = Rect { x: at.0 + dx - w * r.pivot[0], y: at.1 - dy - h * (1.0 - r.pivot[1]), w, h };
+        self.nodes[n].world = world;
+        self.layout_children_of(n, world, None, alpha);
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            let nd = &mut self.nodes[k];
+            let f = |r: Rect| Rect { x: at.0 + (r.x - at.0) * unit, y: at.1 + (r.y - at.1) * unit, w: r.w * unit, h: r.h * unit };
+            nd.world = f(nd.world);
+            nd.clip = nd.clip.map(f);
+            nd.gscale *= unit;
+            stack.extend(nd.children.iter().copied());
+        }
     }
 
     fn is_canvas(&self, n: NodeId) -> bool {
@@ -840,14 +885,21 @@ impl Ui {
 
     /// Topmost visible node under a point that has one of the components.
     pub fn hit(&self, x: f32, y: f32, kinds: &[&str]) -> Option<NodeId> {
-        let mut best = None;
+        let mut best = (i64::MIN, None);
         for &r in &self.roots {
-            self.hit_walk(r, x, y, kinds, &mut best);
+            self.hit_walk(r, x, y, kinds, (false, 0), &mut best);
         }
-        best
+        best.1
     }
 
-    fn hit_walk(&self, n: NodeId, x: f32, y: f32, kinds: &[&str], best: &mut Option<NodeId>) {
+    /// The same, looking only inside one node.
+    pub fn hit_in(&self, root: NodeId, x: f32, y: f32, kinds: &[&str]) -> Option<NodeId> {
+        let mut best = (i64::MIN, None);
+        self.hit_walk(root, x, y, kinds, (false, 0), &mut best);
+        best.1
+    }
+
+    fn hit_walk(&self, n: NodeId, x: f32, y: f32, kinds: &[&str], (mut handled, mut layer): (bool, i64), best: &mut (i64, Option<NodeId>)) {
         let node = &self.nodes[n];
         if !node.active || node.dead {
             return;
@@ -857,26 +909,45 @@ impl Ui {
                 return;
             }
         }
+        // Canvases stack by their sorting order, not by their place in the scene.
+        if let Some(c) = self.comp(n, "Canvas") {
+            let nested = node.parent.is_some_and(|p| self.canvas_above(p));
+            if !nested || c.data["m_OverrideSorting"].as_i64() == Some(1) {
+                layer = c.data["m_SortingOrder"].as_i64().unwrap_or(0);
+            }
+        }
         if node.comps.iter().any(|c| c.enabled && kinds.contains(&c.kind.as_str())) {
             // Unity hits graphics, then hands the click to the nearest
             // handler above. A handler with no graphic of its own is hit
             // through its children's (a gallery tile's frame and picture).
             let own = node.world.contains(x, y) && node.clip.map_or(true, |c| c.contains(x, y));
-            let inside = if self.has_ray_graphic(n) || !self.subtree_has_graphic(n) {
-                own
-            } else {
-                node.children.iter().any(|&k| self.graphic_at(k, x, y))
-            };
-            if inside {
-                *best = Some(n);
+            // So is the part of a label that sticks out of its button.
+            let inside = own && (self.has_ray_graphic(n) || !self.subtree_has_graphic(n)) || node.children.iter().any(|&k| self.graphic_at(k, x, y));
+            if inside && layer >= best.0 {
+                *best = (layer, Some(n));
             }
+            handled = true;
+        } else if !handled && layer >= best.0 && self.has_ray_graphic(n) && node.world.contains(x, y) && node.clip.map_or(true, |c| c.contains(x, y)) {
+            // A window drawn on top keeps clicks from what lies beneath it.
+            *best = (layer, None);
         }
         for &k in &node.children {
-            self.hit_walk(k, x, y, kinds, best);
+            self.hit_walk(k, x, y, kinds, (handled, layer), best);
         }
     }
 
-    const GRAPHICS: [&'static str; 4] = ["Image", "RawImage", "TextMeshProUGUI", "Text"];
+    fn canvas_above(&self, n: NodeId) -> bool {
+        let mut at = Some(n);
+        while let Some(i) = at {
+            if self.has(i, "Canvas") {
+                return true;
+            }
+            at = self.nodes[i].parent;
+        }
+        false
+    }
+
+    const GRAPHICS: [&'static str; 5] = ["Image", "RawImage", "TextMeshProUGUI", "Text", "UguiNovelText"];
 
     /// A graphic on the node that takes clicks (raycast target).
     fn has_ray_graphic(&self, n: NodeId) -> bool {

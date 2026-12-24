@@ -5,6 +5,7 @@
 //! sound, and turns touches and keys into UI events.
 
 use crate::audio;
+use crate::film::Films;
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Keycode;
 use sdl2::mouse::MouseButton;
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use utcore::engine::Wait;
 use utcore::text::Glyph;
+use utcore::stage::StageItem;
 use utcore::ui::{color, fnum, NodeId, Rect};
 use utcore::{App, AudioCmd, Request};
 
@@ -50,6 +52,12 @@ impl Fonts {
         let general = |n: &str| matches!(n, "ja" | "ko" | "sc" | "tc") || n.starts_with("thsarabunnew");
         let mut v: Vec<usize> = (0..self.list.len()).filter(|&i| general(&self.list[i].0)).collect();
         v.sort_by_key(|&i| if self.list[i].0 == first { 0 } else { 1 });
+        // Letters no script font has (Vietnamese). The Thai faces have them too,
+        // but much smaller, so they only come first in Thai.
+        let at = v.iter().position(|&i| lang != "Thai" && self.list[i].0.starts_with("thsarabunnew")).unwrap_or(v.len());
+        if let Some(i) = self.list.iter().position(|x| x.0 == "legacy") {
+            v.insert(at, i);
+        }
         v
     }
     /// The chain for a text that names its own font: that font first.
@@ -85,6 +93,11 @@ struct Gfx {
     atlases: HashMap<String, (u32, u32, Vec<u8>)>,
     /// The GPU's texture size limit (old devices: 2048).
     max_tex: u32,
+    /// The original blends in linear light.
+    linear: bool,
+    films: Films,
+    /// Rule pictures of wipes, reduced to a grid.
+    rules: HashMap<String, Vec<f32>>,
 }
 
 /// Halve an RGBA image (2x2 box filter).
@@ -143,6 +156,9 @@ fn sepia(px: &mut [u8]) {
     }
 }
 
+/// Columns and rows a picture is cut into for a wipe.
+const RULE_GRID: (usize, usize) = (120, 54);
+
 impl Gfx {
     /// A picture by key: "img/..png", "ui/..png", or "dice/..json#pattern";
     /// a "|sepia" suffix gives the sepia-toned version.
@@ -182,7 +198,7 @@ impl Gfx {
                     }
                 }
             }
-            if base.starts_with("ui/") {
+            if self.linear && base.starts_with("ui/") {
                 linear_overlay(&mut px);
             }
             let (mut w, mut h) = (w, h);
@@ -204,17 +220,15 @@ impl Gfx {
 
     /// Assemble a Dicing pattern from its atlas cells.
     fn dice(&mut self, app: &mut App, entry: &str, pat: &str) -> Option<(u32, u32, Vec<u8>)> {
-        let j = app.e.dice_json(entry)?.clone();
-        let p = &j["patterns"][pat];
-        let cell = j["cell"].as_u64()? as u32;
-        let pad = j["pad"].as_u64()? as u32;
+        let d = app.e.dice_file(entry)?;
+        let (cell, pad, p) = (d.cell, d.pad, d.patterns.get(pat)?.clone());
         let inner = cell - pad * 2;
-        let (w, h) = (p["w"].as_u64()? as u32, p["h"].as_u64()? as u32);
-        let atlas_name = p["atlas"].as_str()?.to_lowercase();
-        let atlas_key = format!("{}/{atlas_name}.png", entry.trim_end_matches(".json"));
+        let (w, h) = (p.w, p.h);
+        let atlas_key = format!("{}/{}.png", entry.trim_end_matches(".json"), p.atlas.to_lowercase());
         if !self.atlases.contains_key(&atlas_key) {
             let a = decode_png(&app.e.res.read(&atlas_key)?)?;
-            if self.atlases.len() > 6 {
+            let used: usize = self.atlases.values().map(|a| a.2.len()).sum();
+            if used + a.2.len() > self.budget / 2 {
                 self.atlases.clear();
             }
             self.atlases.insert(atlas_key.clone(), a);
@@ -225,10 +239,8 @@ impl Gfx {
         let ny = h.div_ceil(inner);
         let (fw, fh) = (nx * inner, ny * inner);
         let mut out = vec![0u8; (fw * fh * 4) as usize];
-        let clear = p["clear"].as_i64().unwrap_or(-1);
-        for (k, ci) in p["cells"].as_array()?.iter().enumerate() {
-            let ci = ci.as_i64()?;
-            if ci == clear {
+        for (k, &ci) in p.cells.iter().enumerate() {
+            if ci == p.clear {
                 continue;
             }
             let ci = ci as u32;
@@ -254,6 +266,25 @@ impl Gfx {
             px.extend_from_slice(&out[s..s + (w * 4) as usize]);
         }
         Some((w, h, px))
+    }
+
+    /// A rule picture as `RULE_GRID` values from 0 to 1, row by row.
+    fn rule(&mut self, app: &mut App, key: &str) -> Option<&[f32]> {
+        if !self.rules.contains_key(key) {
+            let (w, h, px) = decode_png(&app.e.res.read(key)?)?;
+            let (nx, ny) = RULE_GRID;
+            // The shape is in the alpha channel, or in the grey of an opaque picture.
+            let opaque = px.chunks_exact(4).all(|p| p[3] == 255);
+            let mut v = Vec::with_capacity(nx * ny);
+            for y in 0..ny {
+                for x in 0..nx {
+                    let (sx, sy) = ((x * 2 + 1) * w as usize / (nx * 2), (y * 2 + 1) * h as usize / (ny * 2));
+                    v.push(px[(sy * w as usize + sx) * 4 + if opaque { 0 } else { 3 }] as f32 / 255.0);
+                }
+            }
+            self.rules.insert(key.to_string(), v);
+        }
+        self.rules.get(key).map(|v| v.as_slice())
     }
 
     fn evict(&mut self) {
@@ -284,7 +315,8 @@ impl Gfx {
             } else {
                 // The original blends text in linear light: the soft edges make light letters
                 // (on dark) heavier and dark letters (on light) thinner than in sRGB.
-                let weight = |a: f32| if dark { 1.0 - (1.0 - a).powf(0.55) } else { a.powf(0.55) };
+                let linear = self.linear;
+                let weight = |a: f32| if !linear { a } else if dark { 1.0 - (1.0 - a).powf(0.55) } else { a.powf(0.55) };
                 let rgba: Vec<u8> = cov.iter().flat_map(|a| [255, 255, 255, (weight(*a as f32 / 255.0) * 255.0) as u8]).collect();
                 let mut t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, m.width as u32, m.height as u32).ok()?;
                 t.update(None, &rgba, m.width * 4).ok()?;
@@ -317,7 +349,8 @@ struct TextStyle {
     h: i32, // 0 left 1 centre 2 right
     v: i32, // 0 top 1 middle 2 bottom
     wrap: bool,
-    /// A wrapped line may break inside a Latin word, as Utage's novel text does.
+    /// A wrapped line may break inside a Latin word, as Utage's novel text does
+    /// when it has no text settings.
     split_words: bool,
     spacing: f32,
     bold: bool,
@@ -341,6 +374,12 @@ struct TextStyle {
     pad: f32,
     /// Lines that do not fit are dropped and the last one ends in "…".
     ellipsis: bool,
+    /// Ascent and line height are those of the font file (uGUI Text).
+    natural: bool,
+    /// Lines below the text's area are left out (uGUI's Truncate).
+    truncate: bool,
+    /// uGUI shadow: offset in canvas units (y down) and colour.
+    shadow: Option<([f32; 2], [f32; 4])>,
 }
 
 fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
@@ -429,6 +468,9 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                     own,
                     thai_scale,
                     ellipsis: d["m_overflowMode"].as_i64() == Some(1),
+                    natural: false,
+                    truncate: false,
+                    shadow: None,
                     pad: outline.map_or(0.0, |(reach, _)| 2.0 * reach) + if point > 0.0 { 1.25 / point } else { 0.0 },
                     bold: d["m_fontStyle"].as_i64().unwrap_or(0) & 1 != 0,
                     font,
@@ -440,6 +482,11 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                 let f = &d["m_FontData"];
                 let a = f["m_Alignment"].as_i64().unwrap_or(0);
                 let size = fnum(&f["m_FontSize"]).max(14.0);
+                let effect = |kinds: [&str; 2]| {
+                    let c = node.comps.iter().find(|c| c.enabled && kinds.contains(&c.kind.as_str()))?;
+                    let by = &c.data["m_EffectDistance"];
+                    Some(([fnum(&by["x"]), -fnum(&by["y"])], color(&c.data["m_EffectColor"])))
+                };
                 return Some(TextStyle {
                     size,
                     min: fnum(&f["m_MinSize"]).max(8.0),
@@ -448,11 +495,21 @@ fn text_style(app: &App, n: NodeId) -> Option<TextStyle> {
                     h: (a % 3) as i32,
                     v: (a / 3) as i32,
                     wrap: f["m_HorizontalOverflow"].as_i64() != Some(1),
-                    split_words: node.comps.iter().any(|c| c.kind == "UguiNovelTextGenerator"),
+                    split_words: node.comps.iter().any(|c| c.kind == "UguiNovelTextGenerator" && !c.data["textSettings"].is_object()),
                     spacing: (fnum(&f["m_LineSpacing"]) - 1.0) * 100.0,
                     bold: f["m_FontStyle"].as_i64().unwrap_or(0) & 1 != 0,
-                    font: matches!(f["m_Font"]["asset"].as_str(), Some("Font:LegacyRuntime" | "Font:Arial")).then(|| "legacy".to_string()),
-                    outline: None,
+                    font: f["m_Font"]["asset"].as_str().map(|a| match a.trim_start_matches("Font:") {
+                        "LegacyRuntime" | "Arial" => "legacy".to_string(),
+                        f => f.replace(' ', "").to_lowercase(),
+                    }),
+                    natural: !matches!(f["m_Font"]["asset"].as_str(), Some("Font:LegacyRuntime" | "Font:Arial") | None),
+                    truncate: c.kind == "Text" && f["m_VerticalOverflow"].as_i64() == Some(0),
+                    outline: effect(["UguiRichOutline", "Outline"]).map(|(d, c)| (d[0].abs() / size, c)).or_else(|| {
+                        // Or the text's material draws one.
+                        let ol = &d["outline"];
+                        ol.is_object().then(|| (fnum(&ol["by"]) / size, color(&ol["color"])))
+                    }),
+                    shadow: effect(["Shadow", "Shadow"]),
                     // Utage adds a fixed gap between the characters of its novel text.
                     cspace: node.comps.iter().find(|c| c.kind == "UguiNovelTextGenerator").map_or(0.0, |g| fnum(&g.data["letterSpaceSize"]) / size),
                     asc: 1.05,
@@ -530,7 +587,9 @@ fn layout_lines(fonts: &Fonts, order: &[usize], gl: &[Glyph], base: f32, width: 
             continue;
         }
         // TextMeshPro also breaks after a hyphen.
-        if g.ch == ' ' || (g.ch == '-' && i > start && gl[i - 1].ch != ' ') {
+        // Utage's novel text also breaks after most other signs.
+        let sign = st.natural && "!#%&),.:=>?]}".contains(g.ch) && gl.get(i + 1).is_some_and(|n| !",)]}?!:;/.\"'".contains(n.ch));
+        if g.ch == ' ' || sign || (g.ch == '-' && i > start && gl[i - 1].ch != ' ') {
             last_space = Some(i + 1);
         }
         maxsize = maxsize.max(gsize(g, base));
@@ -583,6 +642,10 @@ struct Ctx<'a> {
     /// Canvas units -> window pixels.
     scale: f32,
     off: (f32, f32),
+    /// Seconds the stage prefab being drawn has been there.
+    age: f32,
+    /// Draw pictures mirrored.
+    flip: bool,
 }
 
 impl Ctx<'_> {
@@ -612,7 +675,7 @@ impl Ctx<'_> {
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
         if let Some(r) = self.r(x, y, w, h) {
             self.canvas.set_blend_mode(BlendMode::Blend);
-            let [red, green, blue, alpha] = flat_blend(c);
+            let [red, green, blue, alpha] = flat_blend(c, self.gfx.linear);
             self.canvas.set_draw_color(Color::RGBA(red, green, blue, alpha));
             let _ = self.canvas.fill_rect(r);
         }
@@ -622,7 +685,7 @@ impl Ctx<'_> {
         let Some(dst) = self.r(x, y, w, h) else { return };
         // The plain white sprite is a flat colour, alpha included.
         if key.starts_with("ui/white#") {
-            let [r, g, b, a] = flat_blend(tint);
+            let [r, g, b, a] = flat_blend(tint, self.gfx.linear);
             if let Some(img) = self.gfx.image(app, key) {
                 img.tex.set_color_mod(r, g, b);
                 img.tex.set_alpha_mod(a);
@@ -632,15 +695,16 @@ impl Ctx<'_> {
         }
         // A tinted UI picture is corrected for blending as the colour it will have.
         let rgb = [tint[0], tint[1], tint[2]].map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
-        let baked = (key.starts_with("ui/") && rgb != [255; 3]).then(|| format!("{key}|tint:{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
+        let baked = (self.gfx.linear && key.starts_with("ui/") && rgb != [255; 3]).then(|| format!("{key}|tint:{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]));
         let (key, rgb) = match &baked {
             Some(k) => (k.as_str(), [255; 3]),
             None => (key, rgb),
         };
+        let alpha = if self.gfx.linear { linear_alpha(tint) } else { tint[3].clamp(0.0, 1.0) };
         if let Some(img) = self.gfx.image(app, key) {
             img.tex.set_color_mod(rgb[0], rgb[1], rgb[2]);
-            img.tex.set_alpha_mod((linear_alpha(tint) * 255.0) as u8);
-            let _ = self.canvas.copy(&img.tex, src, dst);
+            img.tex.set_alpha_mod((alpha * 255.0) as u8);
+            let _ = if self.flip { self.canvas.copy_ex(&img.tex, src, dst, 0.0, None, true, false) } else { self.canvas.copy(&img.tex, src, dst) };
         }
     }
 
@@ -691,12 +755,19 @@ impl Ctx<'_> {
             &scaled
         };
         let order = self.fonts.order_for(st.font.as_deref(), app.lang_name());
+        let (mut asc, mut lh) = (st.asc, st.lh);
+        if st.natural && self.fonts.list[order[0]].0 == st.font.as_deref().unwrap_or("") {
+            if let Some(m) = self.fonts.list[order[0]].1.horizontal_line_metrics(1.0) {
+                (asc, lh) = (m.ascent, m.new_line_size);
+            }
+        }
         let mut size = st.size;
-        let line_gap = |s: f32| s * (st.lh + st.spacing / 100.0);
+        // uGUI's line spacing is a factor on the line height, TextMeshPro's an addition.
+        let line_gap = |s: f32| if st.natural { s * lh * (1.0 + st.spacing / 100.0) } else { s * (lh + st.spacing / 100.0) };
         // Text block height: line pitches between lines, one line height for the last.
         let block = |lines: &[Line]| -> f32 {
             let n = lines.len();
-            lines.iter().enumerate().map(|(i, l)| if i + 1 == n { l.size * st.lh } else { line_gap(l.size) }).sum()
+            lines.iter().enumerate().map(|(i, l)| if i + 1 == n { l.size * lh } else { line_gap(l.size) }).sum()
         };
         let mut lines = layout_lines(self.fonts, &order, gl, size, r.w, st.wrap, st.split_words, st);
         if st.auto {
@@ -731,6 +802,15 @@ impl Ctx<'_> {
             }
             gl = &cut;
         }
+        if st.truncate {
+            while lines.len() > 1 && block(&lines) > r.h + 1.0 {
+                lines.pop();
+            }
+            // Rather than show a label's first word only, let it run past its area.
+            if lines.len() == 1 && lines[0].end < gl.len() && !gl.iter().any(|g| g.ch == '\n') {
+                lines = layout_lines(self.fonts, &order, gl, size, r.w, false, st.split_words, st);
+            }
+        }
         let total = block(&lines);
         let mut y = r.y + match st.v {
             1 => (r.h - total) / 2.0,
@@ -740,8 +820,8 @@ impl Ctx<'_> {
         // Glyphs to draw: font, char, pixel size, position, colour, bold.
         let mut placed: Vec<(usize, char, u32, i32, i32, [f32; 4], bool)> = Vec::new();
         'lines: for line in &lines {
-            let lh = line_gap(line.size);
-            let base_y = y + line.size * st.asc;
+            let step = line_gap(line.size);
+            let base_y = y + line.size * asc;
             let mut x = r.x + match st.h {
                 1 => (r.w - line.width) / 2.0,
                 2 => r.w - line.width,
@@ -771,7 +851,7 @@ impl Ctx<'_> {
                     end = Some((edge.unwrap_or(x), base_y));
                 }
             }
-            y += lh;
+            y += step;
         }
         // The outline goes under every face: stamp each glyph around a ring.
         if let Some((reach, oc)) = st.outline {
@@ -791,6 +871,16 @@ impl Ctx<'_> {
                             }
                         }
                     }
+                }
+            }
+        }
+        if let Some((by, sc)) = st.shadow {
+            let (dx, dy) = ((by[0] * self.scale).round() as i32, (by[1] * self.scale).round() as i32);
+            for &(fi, ch, px, gx, gy, c, _) in &placed {
+                if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
+                    tex.set_color_mod((sc[0] * 255.0) as u8, (sc[1] * 255.0) as u8, (sc[2] * 255.0) as u8);
+                    tex.set_alpha_mod((sc[3] * c[3] * alpha * 255.0) as u8);
+                    let _ = self.canvas.copy(tex, None, SRect::new(gx + dx, gy + dy, *w, *h));
                 }
             }
         }
@@ -823,9 +913,11 @@ fn linear_alpha(c: [f32; 4]) -> f32 {
 
 /// The sRGB colour and alpha that draw a flat translucent colour as the original's linear-light
 /// blend would.
-fn flat_blend(c: [f32; 4]) -> [u8; 4] {
+fn flat_blend(c: [f32; 4], linear: bool) -> [u8; 4] {
     let mut px = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    if c[0].max(c[1]).max(c[2]) <= 0.01 {
+    if !linear {
+        // As it is.
+    } else if c[0].max(c[1]).max(c[2]) <= 0.01 {
         px[3] = (linear_alpha(c) * 255.0).round() as u8;
     } else {
         linear_overlay(&mut px);
@@ -888,8 +980,11 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
     cx.clip(node.clip);
     let r = node.world;
     let tint = node_tint(app, n);
+    cx.flip = node.flip;
     for c in &node.comps {
-        if !c.enabled {
+        // Unity gives a graphic whose area is turned inside out no shape.
+        let none = (r.w < 0.0 || r.h < 0.0) && ["Image", "RawImage", "Text", "UguiNovelText"].contains(&c.kind.as_str());
+        if !c.enabled || none {
             continue;
         }
         let d = &c.data;
@@ -977,12 +1072,34 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
             }
             "AdvUguiMessageWindowFaceIcon" => {
                 if let Some(key) = node.image.clone() {
-                    if let Some((iw, ih)) = cx.img_size(app, &key) {
+                    let (pw, ph) = app.e.pic_size(&key);
+                    if let (Some([x, y, w, h]), Some((iw, ih)), true) = (app.e.face_rect, cx.img_size(app, &key), ph > 0.0) {
+                        // Part of the picture, measured from its top left, fills the icon.
+                        let k = (iw as f32 / pw.max(1.0), ih as f32 / ph.max(1.0));
+                        let src = SRect::new((x * k.0) as i32, (y * k.1) as i32, ((w * k.0) as u32).max(1), ((h * k.1) as u32).max(1));
+                        cx.blit(app, &key, Some(src), r.x, r.y, r.w, r.h, [1.0, 1.0, 1.0, alpha]);
+                    } else if let Some((iw, ih)) = cx.img_size(app, &key) {
                         let s = (r.w / iw as f32).min(r.h / ih as f32);
                         let (w, h) = (iw as f32 * s, ih as f32 * s);
                         cx.blit(app, &key, None, r.x + (r.w - w) / 2.0, r.y + r.h - h, w, h, [1.0, 1.0, 1.0, alpha]);
                     }
                 }
+            }
+            "SpriteRenderer" if !node.comps.iter().any(|m| m.kind == "Image") => {
+                // A picture in the world, 100 pixels to a unit, about the node's origin.
+                let anim = node.comps.iter().find(|a| a.kind == "Animator").and_then(|a| {
+                    let f = a.data["frames"].as_array().filter(|f| !f.is_empty())?;
+                    let k = cx.age / fnum(&a.data["length"]).max(0.01);
+                    let k = if a.data["loop"].as_i64() == Some(1) { k.fract() } else { k.min(0.999) };
+                    f[(k * f.len() as f32) as usize].as_str()
+                });
+                let Some(name) = anim.or(d["m_Sprite"]["sprite"].as_str()) else { continue };
+                let key = format!("ui/{name}.png");
+                let Some((iw, ih)) = cx.img_size(app, &key) else { continue };
+                let [l, t, w, h, fw, fh] = app.ui.trims.get(name).copied().unwrap_or([0.0, 0.0, iw as f32, ih as f32, iw as f32, ih as f32]);
+                let k = node.gscale / 100.0;
+                let (x, y) = (r.x + r.w / 2.0 - fw * k / 2.0, r.y + r.h / 2.0 - fh * k / 2.0);
+                cx.blit(app, &key, None, x + l * k, y + t * k, w * k, h * k, mul(color(&d["m_Color"]), [1.0, 1.0, 1.0, alpha]));
             }
             "TextMeshProUGUI" | "Text" | "UguiNovelText" => {
                 let Some(mut st) = text_style(app, n) else { continue };
@@ -1006,6 +1123,7 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
             _ => {}
         }
     }
+    cx.flip = false;
 }
 
 /// Message windows with isLinkPositionIconBrPage put the page icon's root at
@@ -1075,37 +1193,95 @@ fn canvas_nodes(app: &App, root: NodeId) -> Vec<NodeId> {
             walk(app, k, root, out);
         }
     }
-    if app.ui.visible(root) {
+    // A stage prefab has no scene around it.
+    if app.ui.visible(root) || app.ui.nodes[root].parent.is_none() {
         walk(app, root, root, &mut out);
     }
     out
 }
 
-fn draw_stage(cx: &mut Ctx, app: &mut App, shake: (f32, f32)) {
+/// Draw what is on the stage camera (`ui` false) or, up to `order`, on the UI camera.
+fn draw_stage(cx: &mut Ctx, app: &mut App, items: &[StageItem]) {
     cx.canvas.set_clip_rect(None);
-    let items = app.e.stage();
-    let sep = app.e.sepia;
-    let (sw, sh) = (app.ui.width, app.ui.height);
     for it in items {
-        let key = if sep { format!("{}|sepia", it.key) } else { it.key.clone() };
-        let (w, h) = app.e.pic_size(&it.key);
-        let (w, h) = (w * it.scale, h * it.scale);
-        let al = it.align.to_ascii_lowercase();
-        let cx0 = sw / 2.0 + it.x + shake.0;
-        let x = if al.contains("left") { it.x + shake.0 } else if al.contains("right") { sw - w + it.x + shake.0 } else { cx0 - w / 2.0 };
-        let y = if al.starts_with("bottom") {
-            sh - h - it.y + shake.1
-        } else if al.starts_with("top") {
-            -it.y + shake.1
-        } else {
-            sh / 2.0 - it.y - h / 2.0 + shake.1
-        };
-        cx.blit(app, &key, None, x, y, w, h, [1.0, 1.0, 1.0, it.alpha]);
+        draw_item(cx, app, it);
     }
-    let f = app.e.fade_stage;
-    if f.alpha > 0.0 {
-        let c = f.color.map(|v| v as f32 / 255.0);
-        cx.fill(0.0, 0.0, sw, sh, [c[0], c[1], c[2], f.alpha]);
+}
+
+fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
+    let (sw, sh) = (app.ui.width, app.ui.height);
+    let zoom = app.e.zoom;
+    let (zs, zo) = if it.ui { (1.0, [0.0; 2]) } else { (zoom.scale, zoom.offset()) };
+    // From the stage (centre, y up), stretched and seen by the camera, to the canvas.
+    let see = |x: f32, y: f32| {
+        let x = it.about[0] + (x - it.about[0]) * it.stretch[0];
+        let y = it.about[1] + (y - it.about[1]) * it.stretch[1];
+        (sw / 2.0 + (x - zo[0]) * zs, sh / 2.0 - (y - zo[1]) * zs)
+    };
+    if it.key.starts_with("obj/") {
+        let Some(&n) = app.objects.get(&it.key) else { return };
+        // Units of the prefab, at 100 to a stage unit.
+        app.ui.layout_alone(n, see(it.x, it.y), it.scale * 100.0 * it.stretch[0] * zs, it.alpha);
+        cx.age = it.age;
+        for k in canvas_nodes(app, n) {
+            draw_node(cx, app, k);
+        }
+        cx.canvas.set_clip_rect(None);
+        return;
+    }
+    let (w, h) = app.e.pic_size(&it.key);
+    let (w, h) = (w * it.scale, h * it.scale);
+    let al = it.align.to_ascii_lowercase();
+    // Left and top edge.
+    let x = if al.contains("left") { it.x - sw / 2.0 } else if al.contains("right") { it.x + sw / 2.0 - w } else { it.x - w / 2.0 };
+    let y = if al.starts_with("bottom") { it.y - sh / 2.0 + h } else if al.starts_with("top") { it.y + sh / 2.0 } else { it.y + h / 2.0 };
+    let (x0, y0) = see(x, y);
+    let (x1, y1) = see(x + w, y - h);
+    let r = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    if it.key.starts_with("vid/") {
+        let Some(dst) = cx.r(r.x, r.y, r.w, r.h) else { return };
+        if let Some(t) = cx.gfx.films.texture(&it.key) {
+            t.set_blend_mode(BlendMode::Blend);
+            t.set_alpha_mod((it.alpha * 255.0) as u8);
+            let _ = cx.canvas.copy_ex(t, None, dst, 0.0, None, it.flip, false);
+        }
+        return;
+    }
+    let key = if app.e.sepia { format!("{}|sepia", it.key) } else { it.key.clone() };
+    let grid = it.rule.as_ref().and_then(|u| {
+        // The edge moves from the bright end of the rule to the dark one.
+        let v = cx.gfx.rule(app, &u.key)?;
+        Some(v.iter().map(|g| ((u.shown * (1.0 + u.vague) - (1.0 - g)) / u.vague).clamp(0.0, 1.0)).collect::<Vec<f32>>())
+    });
+    let Some(dst) = cx.r(r.x, r.y, r.w, r.h) else { return };
+    let Some(img) = cx.gfx.image(app, &key) else { return };
+    match grid {
+        None => {
+            img.tex.set_color_mod(255, 255, 255);
+            img.tex.set_alpha_mod((it.alpha * 255.0) as u8);
+            let _ = cx.canvas.copy_ex(&img.tex, None, dst, 0.0, None, it.flip, false);
+        }
+        Some(grid) => {
+            img.tex.set_color_mod(255, 255, 255);
+            let (nx, ny) = (RULE_GRID.0 as i32, RULE_GRID.1 as i32);
+            let cut = |len: i32, i: i32, n: i32| (len as i64 * i as i64 / n as i64) as i32;
+            let (iw, ih, dw, dh) = (img.w as i32, img.h as i32, dst.width() as i32, dst.height() as i32);
+            for j in 0..ny {
+                for i in 0..nx {
+                    let a = grid[(j * nx + i) as usize] * it.alpha;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let k = if it.flip { nx - 1 - i } else { i };
+                    let (sx, sy) = (cut(iw, k, nx), cut(ih, j, ny));
+                    let (dx, dy) = (cut(dw, i, nx), cut(dh, j, ny));
+                    let src = SRect::new(sx, sy, (cut(iw, k + 1, nx) - sx).max(1) as u32, (cut(ih, j + 1, ny) - sy).max(1) as u32);
+                    let to = SRect::new(dst.x() + dx, dst.y() + dy, (cut(dw, i + 1, nx) - dx).max(1) as u32, (cut(dh, j + 1, ny) - dy).max(1) as u32);
+                    img.tex.set_alpha_mod((a * 255.0) as u8);
+                    let _ = cx.canvas.copy_ex(&img.tex, src, to, 0.0, None, it.flip, false);
+                }
+            }
+        }
     }
 }
 
@@ -1116,23 +1292,35 @@ fn draw(cx: &mut Ctx, app: &mut App) {
     // Both of the original's cameras shake, so the UI moves with the stage.
     let shake = app.e.shake_offset();
     cx.off = (cx.off.0 + shake.0 * cx.scale, cx.off.1 + shake.1 * cx.scale);
-    let list = canvases(app);
-    let mut stage_done = false;
-    for (_, _, root) in &list {
-        let is_bg = app.ui.nodes[*root].name.contains("BackGround");
-        if !is_bg && !stage_done {
-            if app.in_game() || app.e.running() {
-                draw_stage(cx, app, (0.0, 0.0));
-            }
-            stage_done = true;
+    let items = if app.in_game() || app.e.running() { app.e.stage() } else { Vec::new() };
+    let (mut over, under): (Vec<StageItem>, Vec<StageItem>) = items.into_iter().partition(|i| i.ui);
+    over.reverse();
+    let mut under = Some(under);
+    let mut stage = |cx: &mut Ctx, app: &mut App| {
+        let Some(items) = under.take() else { return };
+        draw_stage(cx, app, &items);
+        let f = app.e.fade_stage;
+        if f.alpha > 0.0 {
+            let c = f.color.map(|v| v as f32 / 255.0);
+            let (w, h) = (app.ui.width, app.ui.height);
+            cx.fill(0.0, 0.0, w, h, [c[0], c[1], c[2], f.alpha]);
         }
-        for n in canvas_nodes(app, *root) {
+    };
+    for (order, _, root) in canvases(app) {
+        if !app.ui.nodes[root].name.contains("BackGround") {
+            stage(cx, app);
+            // Objects on the UI camera go between the canvases.
+            while let Some(it) = over.pop_if(|i| i.order as i64 <= order) {
+                draw_stage(cx, app, &[it]);
+            }
+        }
+        for n in canvas_nodes(app, root) {
             draw_node(cx, app, n);
         }
     }
-    if !stage_done && (app.in_game() || app.e.running()) {
-        draw_stage(cx, app, shake);
-    }
+    stage(cx, app);
+    over.reverse();
+    draw_stage(cx, app, &over);
     cx.canvas.set_clip_rect(None);
     let f = app.e.fade_ui;
     if f.alpha > 0.0 && app.in_game() {
@@ -1141,24 +1329,6 @@ fn draw(cx: &mut Ctx, app: &mut App) {
     }
     if app.title_fade > 0.0 && app.view == "UtageUguiTitle" {
         cx.fill(0.0, 0.0, app.ui.width, app.ui.height, [0.0, 0.0, 0.0, app.title_fade]);
-    }
-}
-
-#[allow(dead_code)]
-fn open_pak(path: Option<&str>) -> Result<lmcore::Pak, String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = path;
-        let rw = sdl2::rwops::RWops::from_file("game.pak", "rb")?;
-        return lmcore::Pak::open(Box::new(rw)).map_err(|e| e.to_string());
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let p = match path {
-            Some(p) => PathBuf::from(p),
-            None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("game.pak"),
-        };
-        lmcore::Pak::open_file(&p.to_string_lossy()).map_err(|e| format!("{}: {e}", p.display()))
     }
 }
 
@@ -1280,8 +1450,8 @@ fn auto_save(app: &mut App, dir: &std::path::Path) {
     let _ = std::fs::write(dir.join("system.json"), app.system_json());
 }
 
-pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
-    let _ = &mut pak;
+/// `open` opens the pack once more, for the threads that read videos.
+pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> Result<(), String> {
     let video = sdl.video()?;
     let mut fonts = Fonts { list: Vec::new() };
     let names: Vec<String> = pak.names().filter(|n| n.starts_with("fonts/")).cloned().collect();
@@ -1348,7 +1518,7 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
     }
     let mut wb = video.window(&title, ww, wh);
     wb.position_centered().resizable().allow_highdpi();
-    app.desktop = !cfg!(target_os = "android");
+    app.desktop = !cfg!(target_os = "android") && std::env::var("UT_MOBILE").is_err();
     if !app.desktop || (app.e.sys.fullscreen && std::env::var("UT_WINDOW").is_err()) {
         wb.fullscreen_desktop();
     }
@@ -1361,7 +1531,9 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         (0, _) | (_, 0) => 2048,
         (a, b) => a.min(b),
     };
-    let mut gfx = Gfx { tc, imgs: HashMap::new(), bytes: 0, budget, frame: 0, glyphs: HashMap::new(), atlases: HashMap::new(), max_tex };
+    let mut gfx = Gfx { tc, imgs: HashMap::new(), bytes: 0, budget, frame: 0, glyphs: HashMap::new(), atlases: HashMap::new(), max_tex, linear: app.linear, films: Films::new(open), rules: HashMap::new() };
+    // The videos keep the HD colours of their sources.
+    unsafe { sdl2::sys::SDL_SetYUVConversionMode(sdl2::sys::SDL_YUV_CONVERSION_MODE::SDL_YUV_CONVERSION_BT709) };
     let mut sounds: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
     let mut bgm_file = String::new();
     let mut events = sdl.event_pump()?;
@@ -1417,6 +1589,10 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                 Event::MouseMotion { x, y, mousestate, .. } if mousestate.left() => {
                     let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
                     app.motion(ux, uy);
+                }
+                Event::MouseMotion { x, y, .. } if app.desktop => {
+                    let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
+                    app.hover(ux, uy);
                 }
                 Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } => {
                     let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
@@ -1581,8 +1757,72 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
                         }
                         eprintln!("GOTO stopped at {seen}");
                     }
+                    ["set", name, v] => {
+                        let v = match *v {
+                            "TRUE" => utcore::expr::Val::Bool(true),
+                            v => v.parse().map_or_else(|_| utcore::expr::Val::Str(v.into()), utcore::expr::Val::Num),
+                        };
+                        app.e.set_param(name, v);
+                    }
+                    // Let time pass at once.
+                    ["sim", secs] => {
+                        for _ in 0..(secs.parse::<f32>().unwrap_or(0.0) * 20.0) as u32 {
+                            app.update(0.05);
+                        }
+                    }
+                    // Print what a click at every step of a grid lands on.
+                    ["hits", step] => {
+                        let step = step.parse::<usize>().unwrap_or(40).max(1);
+                        let mut got: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+                        for y in (0..1080).step_by(step) {
+                            for x in (0..1920).step_by(step) {
+                                if let Some(n) = app.ui.hit(x as f32, y as f32, &App::CLICKABLE) {
+                                    got.entry(n).or_insert((x, y, 0)).2 += 1;
+                                }
+                            }
+                        }
+                        for n in 0..app.ui.nodes.len() {
+                            let node = &app.ui.nodes[n];
+                            if node.dead || !app.ui.visible(n) || !node.comps.iter().any(|c| c.enabled && App::CLICKABLE.contains(&c.kind.as_str())) {
+                                continue;
+                            }
+                            let w = node.world;
+                            if w.x + w.w <= 0.0 || w.x >= 1920.0 || w.y + w.h <= 0.0 || w.y >= 1080.0 {
+                                continue;
+                            }
+                            let c = got.get(&n).map_or(0, |g| g.2);
+                            eprintln!("HIT {} {c} {n} [{:.0} {:.0} {:.0} {:.0}] in {}", node.name, w.x, w.y, w.w, w.h, node.parent.map_or("", |p| app.ui.nodes[p].name.as_str()));
+                        }
+                    }
+                    // Click a node by its name, wherever it is.
+                    ["press", name] => {
+                        let n = (0..app.ui.nodes.len()).rev().find(|&n| app.ui.nodes[n].name == *name && !app.ui.nodes[n].dead && app.ui.visible(n));
+                        match n {
+                            Some(n) => app.activate(n),
+                            None => eprintln!("PRESS no {name}"),
+                        }
+                    }
+                    // Tap on to the next page, choice or name entry.
+                    // Go on from a row, by the number `dump` prints.
+                    ["pc", n] => {
+                        app.e.pc = n.parse().unwrap_or(0);
+                        app.e.wait = Wait::None;
+                    }
+                    ["lang", name] => app.set_language(name),
+                    ["next"] => {
+                        app.e.tap();
+                        for _ in 0..4000 {
+                            app.update(0.05);
+                            match app.e.wait {
+                                Wait::Page if app.e.typing => app.e.tap(),
+                                Wait::Page | Wait::Choice | Wait::NameInput | Wait::Idle => break,
+                                _ => {}
+                            }
+                        }
+                    }
                     ["shot", f] => shot_to = Some(f.to_string()),
                     ["dump"] => {
+                        eprintln!("unknown={:?} objects={}", app.e.unknown, app.objects.len());
                         let st = app.e.stage();
                         let row = app.e.scen.rows.get(app.e.pc).map(|r| format!("{}:{} {} {:?}", r.sheet, r.line, r.cmd, r.args)).unwrap_or_default();
                         eprintln!(
@@ -1692,27 +1932,52 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak) -> Result<(), String> {
         }
         // The name entry box shows what is being typed.
         // Utage's name input uses the legacy uGUI field; it starts empty.
-        if let Some(field) = app.ui.find("InputField (Legacy)") {
+        if let Some(field) = app.ui.find("InputField (Legacy)").or_else(|| app.ui.find("InputField")) {
             app.ui.nodes[field].active = editing.is_some();
             if let Some((_, cur)) = &editing {
                 // A caret that blinks about twice a second.
                 let caret = if (gfx.frame / 30) % 2 == 0 { "|" } else { "" };
                 let shown = format!("{cur}{caret}");
-                if let Some(t) = app.ui.find_in(field, "Text (Legacy)") {
+                if let Some(t) = app.ui.find_in(field, "Text (Legacy)").or_else(|| app.ui.find_in(field, "Text")) {
                     app.ui.set_text(t, &shown);
                 }
                 if let Some(p) = app.ui.find_in(field, "Placeholder") {
                     app.ui.nodes[p].active = false;
                 }
                 app.ui.layout();
+                if !app.desktop {
+                    // Keep it clear of the on-screen keyboard.
+                    let w = app.ui.nodes[field].world;
+                    let up = w.y + w.h / 2.0 - app.ui.height * 0.18;
+                    if up > 1.0 {
+                        app.ui.nodes[field].rect.apos[1] += up;
+                        app.ui.layout();
+                    }
+                }
             }
         }
         play_audio(&mut app, &mixer, &mut sounds, &mut bgm_file);
         audio::gc(&mixer);
+        let films: Vec<(String, bool)> = if app.in_game() || app.e.running() {
+            app.e.stage().into_iter().filter(|i| i.key.starts_with("vid/")).map(|i| (i.key, i.once)).collect()
+        } else {
+            Vec::new()
+        };
+        let Gfx { films: fl, tc, .. } = &mut gfx;
+        fl.update(&films, dt, app.e.sys.bgm * app.e.sys.master * 2.0, app.e.res.as_mut(), tc, &mixer);
         gfx.frame += 1;
         link_icon(&mut app);
-        let mut cx = Ctx { canvas: &mut canvas, gfx: &mut gfx, fonts: &fonts, scale, off };
+        let mut cx = Ctx { canvas: &mut canvas, gfx: &mut gfx, fonts: &fonts, scale, off, age: 0.0, flip: false };
         draw(&mut cx, &mut app);
+        // The picture is 16:9; bars cover what the games park beside it.
+        canvas.set_clip_rect(None);
+        canvas.set_draw_color(Color::RGB(0, 0, 0));
+        let (bx, by) = (off.0.round().max(0.0) as u32, off.1.round().max(0.0) as u32);
+        for (x, y, w, h) in [(0, 0, bx, oh), (ow - bx, 0, bx, oh), (0, 0, ow, by), (0, oh - by, ow, by)] {
+            if w > 0 && h > 0 {
+                let _ = canvas.fill_rect(SRect::new(x as i32, y as i32, w, h));
+            }
+        }
         if want_shot {
             if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
                 let dir = save_dir.join("ScreenShot");

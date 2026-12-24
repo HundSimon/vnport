@@ -68,6 +68,17 @@ class Scene:
         files += list((data_dir / "Resources").iterdir())
         self.env = UnityPy.load(*map(str, files))
         self.env.typetree_generator = gen
+        self.index()
+
+    @classmethod
+    def bundle(cls, env):
+        """A scene made of the prefab in an asset bundle, which brings its own type trees."""
+        self = cls.__new__(cls)
+        self.env = env
+        self.index()
+        return self
+
+    def index(self):
         self.objs = {}
         for o in self.env.objects:
             self.objs[(os.path.basename(o.assets_file.name).lower(), o.path_id)] = o
@@ -179,16 +190,41 @@ class Scene:
             except Exception:
                 return {"type": name, "id": self.oid(o), "unreadable": True}
             out = {"type": name, "id": self.oid(o), "enabled": d.get("m_Enabled", 1)}
-            out.update(self.clean(o, d))
+            fields = self.clean(o, d)
+            # A script's own field may be called "type" too; the class name wins.
+            if "type" in fields:
+                fields["type_"] = fields["type"]
+            out = {**fields, **out}
             if "m_fontAsset" in d and "m_sharedMaterial" in d:
                 out["material"] = self.ref(o, d["m_sharedMaterial"])
+            if "m_FontData" in d and (ol := self.text_outline(o, d.get("m_Material"))):
+                out["outline"] = ol
             return out
         if t in ("RectTransform", "Transform", "CanvasRenderer"):
             return None
         d = o.read_typetree()
-        out = {"type": t, "id": self.oid(o)}
-        out.update(self.clean(o, d))
+        out = {**self.clean(o, d), "type": t, "id": self.oid(o)}
+        if t == "Animator":
+            out.update(self.frames(o))
         return out
+
+    def frames(self, animator):
+        """The sprites a frame-by-frame clip shows, in order, with its length in seconds."""
+        try:
+            clip = next(o for o in animator.assets_file.objects.values() if o.type.name == "AnimationClip")
+            d = clip.read_typetree()
+            keys = []
+            for ptr in d["m_ClipBindingConstant"]["pptrCurveMapping"]:
+                o = self.resolve(clip, ptr["m_FileID"], ptr["m_PathID"])
+                if o is None or o.type.name != "Sprite":
+                    return {}
+                keys.append(self.sprite(o))
+            if not keys:
+                return {}
+            m = d["m_MuscleClip"]
+            return {"frames": keys, "length": round(m["m_StopTime"] - m["m_StartTime"], 4), "loop": bool(m["m_LoopTime"])}
+        except (StopIteration, KeyError):
+            return {}
 
     def material(self, mo, name):
         """A TMP material's outline settings, or none."""
@@ -207,6 +243,17 @@ class Scene:
                 "color": {k: round(v, 4) for k, v in c.items()},
             }
         return out
+
+    def text_outline(self, o, ref):
+        """Colour and reach of Utage's outline material on a plain uGUI text, or none."""
+        mo = self.resolve(o, ref["m_FileID"], ref["m_PathID"]) if ref and ref["m_PathID"] else None
+        if mo is None or mo.type.name != "Material":
+            return None
+        props = mo.read_typetree()["m_SavedProperties"]
+        fl, co = dict(props["m_Floats"]), dict(props["m_Colors"])
+        if "_OutLineColor" not in co or "_DistanceX" not in fl:
+            return None
+        return {"by": fl["_DistanceX"], "color": {k: round(v, 4) for k, v in co["_OutLineColor"].items()}}
 
     def font_face(self, fo):
         """Ascent and line height per unit of font size, the point size, and the scale TextMeshPro
@@ -251,8 +298,9 @@ class Scene:
 
     def export(self):
         nodes, roots, prefabs = {}, [], []
-        self.queue = [o for o in self.env.objects
-                      if os.path.basename(o.assets_file.name) == "level0" and o.type.name == "GameObject"]
+        files = {os.path.basename(o.assets_file.name) for o in self.env.objects}
+        self.queue = [o for o in self.env.objects if o.type.name == "GameObject"
+                      and ("level0" not in files or os.path.basename(o.assets_file.name) == "level0")]
         self.assets = {}
         self.tmp_fonts = {}
         while self.queue:

@@ -7,6 +7,7 @@
 
 use crate::expr::{self, Params, Val};
 use crate::scenario::{file_key, Row, Scenario};
+use crate::stage::{noise, LayerState, Motion, Pic, Slot, StageItem, Tween, Zoom};
 use crate::text::{self, Glyph};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -34,47 +35,27 @@ pub enum AudioCmd {
     Stop { ch: String, fade: f32 },
 }
 
-/// An image on the stage, in screen units (top left origin).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Pic {
-    /// "img/...png" or "dice/...json#pattern".
-    pub key: String,
-    /// Centre position relative to the screen centre, y up (Utage units).
-    pub x: f32,
-    pub y: f32,
-    pub scale: f32,
-    /// Where the picture's anchor sits: "BottomCenter" etc. ("" = centre).
-    pub align: String,
+/// A Dicing file: pictures cut into cells, most of them shared.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Dice {
+    pub cell: u32,
+    pub pad: u32,
+    pub patterns: BTreeMap<String, DicePattern>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Slot {
-    pub pic: Pic,
-    pub label: String,
-    #[serde(skip)]
-    pub alpha: f32,
-    #[serde(skip)]
-    pub fade: f32,
-    #[serde(skip)]
-    pub fade_len: f32,
+#[derive(Debug, Clone, Deserialize)]
+pub struct DicePattern {
+    pub atlas: String,
+    pub w: u32,
+    pub h: u32,
+    pub cells: Vec<i32>,
+    /// The number of the cell that is empty.
+    #[serde(default = "no_cell")]
+    pub clear: i32,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LayerState {
-    pub cur: Option<Slot>,
-    #[serde(skip)]
-    pub old: Option<Slot>,
-}
-
-/// What the stage looks like: drawn bottom to top.
-#[derive(Debug, Clone)]
-pub struct StageItem {
-    pub key: String,
-    pub x: f32,
-    pub y: f32,
-    pub scale: f32,
-    pub align: String,
-    pub alpha: f32,
+fn no_cell() -> i32 {
+    -1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,6 +68,8 @@ pub enum Wait {
     Typing,
     Choice,
     Fade,
+    /// Pictures are moving or the camera is zooming.
+    Motion,
     NameInput,
     /// Not running (title screen, galleries).
     Idle,
@@ -140,13 +123,19 @@ pub struct Snapshot {
     pub date: String,
     #[serde(default)]
     pub sheet: String,
+    #[serde(default)]
+    pub zoom: Zoom,
+    /// An event picture is up: characters are not drawn.
+    #[serde(default)]
+    pub event: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuiMod {
     pub active: Option<bool>,
     pub size: Option<[f32; 2]>,
-    pub pos: Option<[f32; 2]>,
+    /// Either axis may be left as it was.
+    pub pos: Option<[Option<f32>; 2]>,
 }
 
 /// Settings and unlocks shared by every save (Utage's "system save").
@@ -174,6 +163,9 @@ pub struct System {
     pub fullscreen: bool,
     #[serde(default = "yes")]
     pub mouse_wheel: bool,
+    /// Small things the game's own screens remember.
+    #[serde(default)]
+    pub prefs: BTreeMap<String, String>,
 }
 
 fn yes() -> bool {
@@ -201,6 +193,7 @@ impl Default for System {
             first_run_done: false,
             fullscreen: false,
             mouse_wheel: true,
+            prefs: BTreeMap::new(),
         }
     }
 }
@@ -222,6 +215,8 @@ pub struct Engine {
     pub bg_layer: String,
     pub fade_ui: Fade,
     pub fade_stage: Fade,
+    pub zoom: Zoom,
+    pub event: bool,
     pub shake: f32,
     pub sepia: bool,
     pub window: String,
@@ -229,6 +224,9 @@ pub struct Engine {
     pub menu_on: bool,
     pub name: String,
     pub face: Option<String>,
+    /// The part of the `face` picture that is the face: x and y from the
+    /// bottom left, width, height. None = all of it.
+    pub face_rect: Option<[f32; 4]>,
     pub glyphs: Vec<Glyph>,
     /// Characters of `glyphs` shown so far.
     pub shown: f32,
@@ -256,8 +254,12 @@ pub struct Engine {
     pub messages: Vec<(String, String, String)>,
     pub start_label: String,
     keys: HashMap<String, Vec<String>>,
-    dice: HashMap<String, serde_json::Value>,
+    dice: HashMap<String, Dice>,
     pub sizes: HashMap<String, (f32, f32)>,
+    /// Pictures with nothing in them; not worth drawing.
+    blank: BTreeSet<String>,
+    /// Wipe pictures by lowercase name.
+    pub rules: std::collections::HashMap<String, String>,
     pub unknown: BTreeSet<String>,
     /// When set, every executed row is appended as (index, line, command); for tracing.
     pub trace_rows: Option<Vec<(usize, u32, String)>>,
@@ -269,31 +271,32 @@ const SECS_PER_CHAR_MAX: f32 = 0.1;
 pub const SHAKE_SECS: f32 = 1.0;
 pub const SHAKE_PIXELS: f32 = 30.0;
 
+/// File an entry under its name and, for pictures in sub folders, "folder/name".
+fn index(keys: &mut HashMap<String, Vec<String>>, stem: &str, entry: &str) {
+    let mut parts = stem.rsplit('/');
+    let base = parts.next().unwrap_or(stem);
+    keys.entry(base.to_string()).or_default().push(entry.to_string());
+    if let Some(d) = parts.next() {
+        keys.entry(format!("{d}/{base}")).or_default().push(entry.to_string());
+    }
+}
+
 impl Engine {
     pub fn new(mut res: Box<dyn Res>) -> Result<Engine, String> {
         let raw = res.read("scenario.json").ok_or("pack has no scenario.json")?;
-        let j: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-        let scen = Scenario::load(&j);
+        let scen = Scenario::load(&raw)?;
+        drop(raw);
         // Index the pack by file stem for the graphic and sound tables.
         let mut keys: HashMap<String, Vec<String>> = HashMap::new();
         for n in res.names() {
-            let (stem, ok) = if let Some(s) = n.strip_suffix(".png").filter(|_| n.starts_with("img/")) {
-                (s, true)
-            } else if let Some(s) = n.strip_suffix(".json").filter(|_| n.starts_with("dice/")) {
-                (s, true)
-            } else if let Some(s) = n.strip_suffix(".ogg").filter(|_| n.starts_with("snd/")) {
-                (s, true)
-            } else {
-                ("", false)
-            };
-            if ok {
-                let base = stem.rsplit('/').next().unwrap_or(stem).to_string();
-                keys.entry(base).or_default().push(n.clone());
-                // Also index "folder/name" for event pictures in sub folders.
-                let mut parts = stem.rsplit('/');
-                if let (Some(b), Some(d)) = (parts.next(), parts.next()) {
-                    keys.entry(format!("{d}/{b}")).or_default().push(n.clone());
-                }
+            let stem = n
+                .strip_suffix(".png")
+                .filter(|_| n.starts_with("img/"))
+                .or_else(|| n.strip_suffix(".json").filter(|_| n.starts_with("dice/") || n.starts_with("vid/")))
+                .or_else(|| n.strip_suffix(".ogg").filter(|_| n.starts_with("snd/")));
+            if let Some(stem) = stem {
+                // Videos have three files; their key names them all.
+                index(&mut keys, stem, if n.starts_with("vid/") { stem } else { &n });
             }
         }
         let bg_layer = scen
@@ -314,6 +317,8 @@ impl Engine {
             bg_layer,
             fade_ui: Fade::default(),
             fade_stage: Fade::default(),
+            zoom: Zoom::default(),
+            event: false,
             shake: 0.0,
             sepia: false,
             window: "MessageWindow".into(),
@@ -321,6 +326,7 @@ impl Engine {
             menu_on: true,
             name: String::new(),
             face: None,
+            face_rect: None,
             glyphs: Vec::new(),
             shown: 0.0,
             typing: false,
@@ -345,6 +351,8 @@ impl Engine {
             keys,
             dice: HashMap::new(),
             sizes: HashMap::new(),
+            blank: BTreeSet::new(),
+            rules: Default::default(),
             unknown: BTreeSet::new(),
             trace_rows: None,
             max_log: 100,
@@ -414,27 +422,40 @@ impl Engine {
         cands.first().cloned()
     }
 
+    /// Prefabs that can stand on the stage; the UI scene holds them.
+    pub fn add_objects<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        for n in names {
+            index(&mut self.keys, n, &format!("obj/{n}"));
+        }
+    }
+
     fn picture(&mut self, file: &str, sub: &str, file_type: &str, folders: &[&str]) -> Option<String> {
         let entry = self.find(file, folders)?;
         if entry.starts_with("dice/") || file_type.eq_ignore_ascii_case("Dicing") {
             let pat = if sub.is_empty() { self.first_pattern(&entry)? } else { sub.to_string() };
-            if !self.dice_json(&entry)?["patterns"][&pat].is_object() {
-                return None;
+            let p = self.dice_file(&entry)?.patterns.get(&pat)?;
+            let blank = p.cells.iter().all(|c| *c == p.clear);
+            let key = format!("{entry}#{pat}");
+            if blank {
+                self.blank.insert(key.clone());
             }
-            return Some(format!("{entry}#{pat}"));
+            return Some(key);
         }
         Some(entry)
     }
 
     fn first_pattern(&mut self, entry: &str) -> Option<String> {
-        self.dice_json(entry)?["patterns"].as_object()?.keys().next().cloned()
+        self.dice_file(entry)?.patterns.keys().next().cloned()
     }
 
-    pub fn dice_json(&mut self, entry: &str) -> Option<&serde_json::Value> {
+    pub fn dice_file(&mut self, entry: &str) -> Option<&Dice> {
         if !self.dice.contains_key(entry) {
-            let raw = self.res.read(entry)?;
-            let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-            self.dice.insert(entry.to_string(), v);
+            let d: Dice = serde_json::from_slice(&self.res.read(entry)?).ok()?;
+            // One file may describe hundreds of large pictures.
+            if self.dice.len() >= 24 {
+                self.dice.clear();
+            }
+            self.dice.insert(entry.to_string(), d);
         }
         self.dice.get(entry)
     }
@@ -445,8 +466,12 @@ impl Engine {
             return *s;
         }
         let s = if let Some((entry, pat)) = key.split_once('#') {
-            let j = self.dice_json(entry).map(|j| j["patterns"][pat].clone()).unwrap_or_default();
-            (j["w"].as_f64().unwrap_or(0.0) as f32, j["h"].as_f64().unwrap_or(0.0) as f32)
+            self.dice_file(entry).and_then(|d| d.patterns.get(pat)).map_or((0.0, 0.0), |p| (p.w as f32, p.h as f32))
+        } else if key.starts_with("vid/") {
+            let v: serde_json::Value = self.res.read(&format!("{key}.json")).and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+            (v["width"].as_f64().unwrap_or(0.0) as f32, v["height"].as_f64().unwrap_or(0.0) as f32)
+        } else if key.starts_with("obj/") {
+            (0.0, 0.0)
         } else {
             match self.res.read(key) {
                 Some(d) if d.len() > 24 => (
@@ -493,6 +518,8 @@ impl Engine {
         self.speaker_row = None;
         self.name.clear();
         self.face = None;
+        self.zoom = Zoom::default();
+        self.event = false;
         self.choices.clear();
         self.if_stack.clear();
         self.window_on = false;
@@ -509,6 +536,29 @@ impl Engine {
         self.clear_next = true;
         self.stale = true;
         self.page_snap = None;
+    }
+
+    /// Start again from a label with the parameters as they are.
+    pub fn restart_at(&mut self, label: &str) {
+        self.reset_stage();
+        self.jump(label);
+        self.wait = Wait::None;
+        self.ended = false;
+    }
+
+    /// Set a parameter; one shared by all saves is kept with the settings too.
+    pub fn set_param(&mut self, name: &str, v: Val) {
+        if self.scen.params.iter().any(|p| p.name == name && p.scope.eq_ignore_ascii_case("System")) {
+            self.sys.params.insert(name.to_string(), v.clone());
+        }
+        self.params.insert(name.to_string(), v);
+    }
+
+    /// Open every picture and scene of the galleries.
+    pub fn unlock_gallery(&mut self) {
+        let cg = self.scen.textures.iter().filter(|(_, t)| t.kind.eq_ignore_ascii_case("Event")).map(|(l, _)| l.clone());
+        self.sys.cg.extend(cg);
+        self.sys.scenes.extend(self.scen.scenes.iter().map(|s| s.label.clone()));
     }
 
     pub fn stop_sound(&mut self) {
@@ -534,16 +584,9 @@ impl Engine {
         if self.shake <= 0.0 {
             return (0.0, 0.0);
         }
-        let k = ((SHAKE_SECS - self.shake) * 60.0).max(0.0) as u64;
-        let noise = |i: u64| {
-            let mut z = (k * 2 + i).wrapping_add(0x9E3779B97F4A7C15).wrapping_mul(0xBF58476D1CE4E5B9);
-            z ^= z >> 31;
-            z = z.wrapping_mul(0x94D049BB133111EB);
-            z ^= z >> 29;
-            (z >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-        };
+        let n = noise(((SHAKE_SECS - self.shake) * 60.0).max(0.0) as u64);
         let a = SHAKE_PIXELS * (self.shake / SHAKE_SECS);
-        (noise(0) * a, noise(1) * a)
+        (n[0] * a, n[1] * a)
     }
 
     pub fn running(&self) -> bool {
@@ -558,22 +601,9 @@ impl Engine {
         let a = self.fade_ui.step(dt_eff);
         let b = self.fade_stage.step(dt_eff);
         for l in self.layers.values_mut() {
-            for s in [&mut l.cur, &mut l.old].into_iter().flatten() {
-                if s.fade_len > 0.0 {
-                    s.fade = (s.fade + dt_eff).min(s.fade_len);
-                }
-            }
-            if let Some(o) = &l.old {
-                if o.fade >= o.fade_len {
-                    l.old = None;
-                }
-            }
-            if let Some(c) = &mut l.cur {
-                if c.fade_len > 0.0 && c.fade >= c.fade_len {
-                    c.fade_len = 0.0;
-                }
-            }
+            l.step(dt_eff);
         }
+        self.zoom.step(dt_eff);
         if self.shake > 0.0 {
             self.shake = (self.shake - dt).max(0.0);
         }
@@ -581,6 +611,11 @@ impl Engine {
             Wait::Idle => return false,
             Wait::Fade => {
                 if !(a || b) {
+                    self.wait = Wait::None;
+                }
+            }
+            Wait::Motion => {
+                if self.zoom.run.is_none() && !self.layers.values().any(|l| l.all().any(|s| s.busy())) {
                     self.wait = Wait::None;
                 }
             }
@@ -616,7 +651,7 @@ impl Engine {
             Wait::NameInput | Wait::None => {}
         }
         let mut guard = 0;
-        while self.wait == Wait::None && guard < 2000 {
+        while self.wait == Wait::None && guard < 20000 {
             guard += 1;
             self.step();
         }
@@ -688,14 +723,14 @@ impl Engine {
     pub fn name_entered(&mut self, param: &str, value: &str) {
         let v = value.trim();
         if !v.is_empty() {
-            self.params.insert(param.to_string(), Val::Str(v.to_string()));
+            self.set_param(param, Val::Str(v.to_string()));
         }
         if self.wait == Wait::NameInput {
             self.wait = Wait::None;
         }
     }
 
-    fn row(&self) -> Option<&Row> {
+    fn row(&self) -> Option<Row> {
         self.scen.rows.get(self.pc)
     }
 
@@ -704,7 +739,12 @@ impl Engine {
     }
 
     fn step(&mut self) {
-        let Some(row) = self.row().cloned() else {
+        // Most rows of some games are in branches not taken: pass those by quickly.
+        if self.cond_skip() && !matches!(self.scen.rows.cmd(self.pc), "" | "If" | "ElseIf" | "Else" | "EndIf") {
+            self.pc += 1;
+            return;
+        }
+        let Some(row) = self.row() else {
             self.ended = true;
             self.wait = Wait::Idle;
             return;
@@ -756,13 +796,16 @@ impl Engine {
         }
         // Pending choices are shown before the next non-choice row.
         if !self.choices.is_empty() && cmd != "Selection" {
-            // The original empties the message window (name, icon, text) when choices appear.
-            self.name.clear();
-            self.face = None;
-            self.glyphs.clear();
-            self.page_rows.clear();
-            self.speaker_row = None;
-            self.shown = 0.0;
+            // Choices on a page of their own leave the message window empty (name,
+            // icon, text); a page still open keeps what it says beside them.
+            if self.clear_next {
+                self.name.clear();
+                self.set_face(None, None);
+                self.glyphs.clear();
+                self.page_rows.clear();
+                self.speaker_row = None;
+                self.shown = 0.0;
+            }
             self.typing = false;
             // What follows is a new page, so a save made there reloads after the choice.
             self.clear_next = true;
@@ -771,10 +814,18 @@ impl Engine {
         }
         self.pc += 1;
         let fade = row.argf(6).unwrap_or(0.0);
+        // Showing and hiding pictures takes 0.2 s unless the row says otherwise.
+        let fade_pic = if self.skip_now() { 0.0 } else { row.argf(6).unwrap_or(0.2) };
         let nowait = row.wait.eq_ignore_ascii_case("NoWait");
         match cmd {
-            "" | "Character" | "Text" => self.text_row(&row),
+            "" | "Text" => self.text_row(&row),
+            "Character" => {
+                self.character(&row, fade_pic);
+                self.text_row(&row);
+            }
             c if c.starts_with('*') => {
+                // Every label starts a new page, jumped to or run into.
+                self.clear_next = true;
                 let label = c.to_string();
                 if self.scen.scenes.iter().any(|s| s.label == label) && !self.replay {
                     self.sys.scenes.insert(label);
@@ -783,40 +834,68 @@ impl Engine {
             "Wait" => self.wait = Wait::Time(fade.max(row.argf(1).unwrap_or(0.0))),
             "Bg" | "BgEvent" => {
                 let label = row.arg(1).to_string();
-                if cmd == "BgEvent" {
+                self.event = cmd == "BgEvent";
+                if self.event {
                     self.sys.cg.insert(label.clone());
+                    self.off_all("Character", None, fade_pic);
                 }
                 let layer = self.bg_layer.clone();
-                self.show_texture(&label, &layer, fade);
+                if let Some(pic) = self.texture(&label, &layer) {
+                    self.put(&layer, "BG", &label, pic, [row.argf(4), row.argf(5)], fade_pic, true);
+                }
             }
-            "BgOff" | "BgEventOff" => {
-                let layer = self.bg_layer.clone();
-                self.hide_layer(&layer, fade);
-            }
+            "BgOff" | "BgEventOff" => self.off_all("Bg", None, fade_pic),
             "Sprite" => {
-                let label = row.arg(1).to_string();
-                let layer = if row.arg(3).is_empty() { self.default_sprite_layer() } else { row.arg(3).to_string() };
-                let name = if row.arg(2).is_empty() { label.clone() } else { row.arg(2).to_string() };
-                let _ = name;
-                self.show_texture(&label, &layer, fade);
+                let name = row.arg(1).to_string();
+                let label = if row.arg(2).is_empty() { name.clone() } else { row.arg(2).to_string() };
+                let known = self.scen.layers.iter().any(|l| l.name == row.arg(3));
+                let layer = if known { row.arg(3).to_string() } else { self.default_layer("Sprite") };
+                if let Some(pic) = self.texture(&label, &layer) {
+                    self.put(&layer, &name, &label, pic, [row.argf(4), row.argf(5)], fade_pic, false);
+                }
             }
-            "SpriteOff" => {
-                let target = row.arg(1).to_string();
-                let names: Vec<String> = self
-                    .layers
-                    .iter()
-                    .filter(|(n, l)| {
-                        **n != self.bg_layer && l.cur.is_some() && (target.is_empty() || l.cur.as_ref().is_some_and(|s| s.label == target))
-                    })
-                    .map(|(n, _)| n.clone())
-                    .collect();
-                for n in names {
-                    self.hide_layer(&n, fade);
+            "SpriteOff" => self.off_all("Sprite", Some(row.arg(1)).filter(|n| !n.is_empty()), fade_pic),
+            "CharacterOff" => {
+                let n = row.arg(1);
+                if n.is_empty() || self.layer_of("Character", n).is_some() {
+                    self.off_all("Character", Some(n).filter(|n| !n.is_empty()), fade_pic);
+                } else if let Some(l) = self.layers.get_mut(n) {
+                    l.off(None, fade_pic);
                 }
             }
             "LayerOff" => {
-                let n = row.arg(1).to_string();
-                self.hide_layer(&n, fade);
+                if let Some(l) = self.layers.get_mut(row.arg(1)) {
+                    l.off(None, fade_pic);
+                }
+            }
+            "Tween" => {
+                let waits = !nowait && !row.arg(6).eq_ignore_ascii_case("NoWait");
+                if self.tween(&row, waits) && waits {
+                    self.wait = Wait::Motion;
+                }
+            }
+            "RuleFadeIn" | "RuleFadeOut" => {
+                let rule = self.rules.get(&row.arg(2).to_lowercase()).cloned().unwrap_or_default();
+                if rule.is_empty() {
+                    self.unknown.insert(format!("rule {}", row.arg(2)));
+                }
+                let (vague, secs, out) = (row.argf(3).unwrap_or(0.2), fade_pic, cmd == "RuleFadeOut");
+                if let Some(o) = self.object(row.arg(1)) {
+                    o.wipe(rule, vague, secs, out);
+                    if !nowait {
+                        self.wait = Wait::Motion;
+                    }
+                } else {
+                    self.unknown.insert(format!("object {}", row.arg(1)));
+                }
+            }
+            "ZoomCamera" => {
+                let z = &mut self.zoom;
+                let (scale, at) = (row.argf(2).unwrap_or(z.scale), [row.argf(3).unwrap_or(z.at[0]), row.argf(4).unwrap_or(z.at[1])]);
+                z.go(scale, at, fade_pic);
+                if !nowait {
+                    self.wait = Wait::Motion;
+                }
             }
             "FadeIn" | "FadeOut" => {
                 let color = text::parse_color(row.arg(1)).map(|c| [c[0], c[1], c[2]]).unwrap_or([0, 0, 0]);
@@ -919,11 +998,9 @@ impl Engine {
                     self.gui.entry(row.arg(1).to_string()).or_default().size = Some([w, h]);
                 }
             }
-            "GuiPosition" => {
-                if let (Some(x), Some(y)) = (row.argf(2), row.argf(3)) {
-                    self.gui.entry(row.arg(1).to_string()).or_default().pos = Some([x, y]);
-                }
-            }
+            "GuiPosition" => self.gui.entry(row.arg(1).to_string()).or_default().pos = Some([row.argf(2), row.argf(3)]),
+            // The page is over without the player having to say so.
+            "EndPage" => self.clear_next = true,
             "GuiReset" => {
                 let n = row.arg(1);
                 if n.is_empty() {
@@ -954,7 +1031,8 @@ impl Engine {
             }
             "SendMessage" | "SendMessageByName" => {
                 self.messages.push((row.arg(1).to_string(), row.arg(2).to_string(), row.arg(3).to_string()));
-                if cmd == "SendMessage" && row.arg(1).starts_with("InputField") {
+                // One game spells it "InputFileld".
+                if cmd == "SendMessage" && row.arg(1).starts_with("InputFi") {
                     self.wait = Wait::NameInput;
                 }
             }
@@ -984,109 +1062,231 @@ impl Engine {
         }
     }
 
-    fn default_sprite_layer(&self) -> String {
-        self.scen
-            .layers
-            .iter()
-            .find(|l| l.kind.eq_ignore_ascii_case("Sprite"))
-            .map(|l| l.name.clone())
-            .unwrap_or_else(|| "Sprite".into())
+    /// The layer pictures of a kind go to when a row names none.
+    fn default_layer(&self, kind: &str) -> String {
+        self.scen.layers.iter().find(|l| l.kind.eq_ignore_ascii_case(kind)).map_or_else(|| kind.to_string(), |l| l.name.clone())
     }
 
-    fn show_texture(&mut self, label: &str, layer: &str, fade: f32) {
-        let def = self.scen.textures.get(label).cloned();
-        let (file, sub, ft, x, y, scale, kind) = match &def {
-            Some(d) => (d.file.clone(), d.sub.clone(), d.file_type.clone(), d.x, d.y, d.scale, d.kind.to_ascii_lowercase()),
-            None => (label.to_string(), String::new(), String::new(), 0.0, 0.0, 1.0, String::new()),
+    fn is_kind(&self, layer: &str, kind: &str) -> bool {
+        match self.scen.layers.iter().find(|l| l.name == layer) {
+            Some(l) => l.kind.eq_ignore_ascii_case(kind),
+            None if layer == self.bg_layer => kind == "Bg",
+            None => layer == kind,
+        }
+    }
+
+    /// The layer of this kind that holds an object.
+    fn layer_of(&self, kind: &str, name: &str) -> Option<String> {
+        self.layers.iter().find(|(n, l)| self.is_kind(n, kind) && l.live().any(|s| s.name == name)).map(|(n, _)| n.clone())
+    }
+
+    /// Remove an object, or all of them, from the layers of a kind.
+    fn off_all(&mut self, kind: &str, name: Option<&str>, secs: f32) {
+        let on: Vec<String> = match name {
+            Some(n) => self.layer_of(kind, n).into_iter().collect(),
+            None => self.layers.keys().filter(|l| self.is_kind(l, kind)).cloned().collect(),
         };
-        let folders: &[&str] = match kind.as_str() {
+        for l in on {
+            if let Some(l) = self.layers.get_mut(&l) {
+                l.off(name, secs);
+            }
+        }
+    }
+
+    fn object(&mut self, name: &str) -> Option<&mut Slot> {
+        let layer = ["Bg", "Character", "Sprite"].iter().find_map(|k| self.layer_of(k, name))?;
+        self.layers.get_mut(&layer)?.find(name)
+    }
+
+    /// The picture a Texture label stands for, as it sits on a layer.
+    fn texture(&mut self, label: &str, layer: &str) -> Option<Pic> {
+        let d = self.scen.textures.get(label).cloned().unwrap_or_else(|| crate::scenario::TextureDef { file: label.into(), scale: 1.0, ..Default::default() });
+        let folders: &[&str] = match d.kind.to_ascii_lowercase().as_str() {
             "bg" => &["texture/bg/", "texture/"],
             "event" => &["texture/event/", "texture/"],
             "sprite" => &["texture/sprite/", "texture/"],
             _ => &["texture/"],
         };
-        let Some(key) = self.picture(&file, &sub, &ft, folders) else {
+        let Some(key) = self.picture(&d.file, &d.sub, &d.file_type, folders) else {
             self.unknown.insert(format!("texture {label}"));
-            return;
+            return None;
         };
-        let ld = self.scen.layers.iter().find(|l| l.name == layer).cloned();
-        let (lx, ly, align) = ld.map(|l| (l.x, l.y, l.align)).unwrap_or((0.0, 0.0, String::new()));
-        let pic = Pic { key, x: lx + x, y: ly + y, scale: if scale == 0.0 { 1.0 } else { scale }, align };
-        let fast = self.skip_now();
-        let st = self.layers.entry(layer.to_string()).or_default();
-        if st.cur.as_ref().is_some_and(|c| c.pic == pic) {
-            return;
-        }
-        let f = if fast { 0.0 } else { fade };
-        st.old = st.cur.take().map(|mut o| {
-            o.fade = 0.0;
-            o.fade_len = f;
-            o
-        });
-        if f <= 0.0 {
-            st.old = None;
-        }
-        st.cur = Some(Slot { pic, label: label.to_string(), alpha: 1.0, fade: 0.0, fade_len: f });
+        Some(self.on_layer(key, layer, [d.x, d.y], d.scale, d.once))
     }
 
-    fn hide_layer(&mut self, layer: &str, fade: f32) {
-        let fast = self.skip_now();
-        if let Some(st) = self.layers.get_mut(layer) {
-            let f = if fast { 0.0 } else { fade };
-            st.old = st.cur.take().map(|mut o| {
-                o.fade = 0.0;
-                o.fade_len = f;
-                o
-            });
-            if f <= 0.0 {
-                st.old = None;
+    fn on_layer(&self, key: String, layer: &str, at: [f32; 2], scale: f32, once: bool) -> Pic {
+        let l = self.scen.layers.iter().find(|l| l.name == layer);
+        let (x, y, align) = l.map_or((0.0, 0.0, String::new()), |l| (l.x, l.y, l.align.clone()));
+        Pic { key, x: x + at[0], y: y + at[1], scale: if scale == 0.0 { 1.0 } else { scale }, align, once }
+    }
+
+    /// Show a picture as the default object of a layer, or as a named one.
+    fn put(&mut self, layer: &str, name: &str, label: &str, pic: Pic, at: [Option<f32>; 2], secs: f32, default: bool) {
+        let bg = default && self.is_kind(layer, "Bg");
+        // Pictures of one size dissolve into each other; anything else is a new object.
+        let moving = |k: &str| k.starts_with("vid/") || k.starts_with("obj/");
+        let now = self.layers.get_mut(layer).and_then(|l| if default { l.cur.as_mut() } else { l.find(name) }).filter(|s| s.name == name).map(|s| s.pic.key.clone());
+        let same = now.as_ref().is_some_and(|k| *k == pic.key || !moving(k) && !moving(&pic.key) && self.pic_size(k) == self.pic_size(&pic.key));
+        let st = self.layers.entry(layer.to_string()).or_default();
+        if same {
+            let Some(s) = (if default { st.cur.as_mut() } else { st.find(name) }) else { return };
+            if s.pic.key == pic.key {
+                s.pic = pic;
+            } else {
+                s.change(pic, secs);
+            }
+            s.label = label.into();
+        } else {
+            let mut new = Slot::new(name, label, pic);
+            new.fade_in(secs);
+            if default {
+                if let Some(mut o) = st.cur.replace(new) {
+                    if bg {
+                        o.drop_after(secs);
+                    } else {
+                        o.fade_out(secs);
+                    }
+                    if secs > 0.0 {
+                        st.old.push(o);
+                    }
+                }
+            } else {
+                st.objs.retain(|o| o.anim.gone || o.name != name);
+                st.objs.push(new);
             }
         }
+        if let Some(s) = st.find(name) {
+            s.pos = [at[0].unwrap_or(s.pos[0]), at[1].unwrap_or(s.pos[1])];
+        }
+    }
+
+    /// Stand a Character row's picture on its layer.
+    fn character(&mut self, row: &Row, secs: f32) {
+        let (name, pattern) = character_of(row);
+        if pattern == "Off" {
+            self.off_all("Character", Some(&name), secs);
+            return;
+        }
+        let at = self.layer_of("Character", &name);
+        let asked = row.arg(3);
+        let there = if asked.is_empty() { at.is_some() } else { at.as_deref() == Some(asked) };
+        let known = self.scen.char_pattern(&name, &pattern).filter(|d| !d.file.is_empty());
+        if let Some(d) = known.filter(|_| !self.event && !(pattern.is_empty() && there)) {
+            let layer = if self.is_kind(asked, "Character") { asked.to_string() } else { at.clone().unwrap_or_else(|| self.default_layer("Character")) };
+            if at.as_ref().is_some_and(|a| *a != layer) {
+                self.off_all("Character", Some(&name), secs);
+            }
+            match self.picture(&d.file, &d.sub, &d.file_type, &["texture/character/", "texture/"]) {
+                Some(key) => {
+                    let pic = self.on_layer(key, &layer, [d.x, d.y], d.scale, false);
+                    self.put(&layer, &name, &name, pic, [None, None], secs, true);
+                }
+                None => {
+                    self.unknown.insert(format!("character {name} {pattern}"));
+                }
+            }
+        }
+        let (x, y) = (row.argf(4), row.argf(5));
+        if let Some(s) = self.object(&name) {
+            s.pos = [x.unwrap_or(s.pos[0]), y.unwrap_or(s.pos[1])];
+        }
+    }
+
+    /// Start a Tween row's movement. False if there is nothing to move.
+    fn tween(&mut self, row: &Row, waits: bool) -> bool {
+        let name = row.arg(1);
+        let layer = ["Bg", "Character", "Sprite"].iter().find_map(|k| self.layer_of(k, name));
+        let (lx, ly) = layer.and_then(|n| self.scen.layers.iter().find(|l| l.name == n)).map_or((0.0, 0.0), |l| (l.x, l.y));
+        let mut v: HashMap<&str, &str> = HashMap::new();
+        let words: Vec<&str> = row.arg(3).split([' ', '=']).filter(|w| !w.is_empty()).collect();
+        for kv in words.chunks_exact(2) {
+            v.insert(kv[0], kv[1]);
+        }
+        let num = |k: &str| v.get(k).and_then(|x| x.parse::<f32>().ok());
+        let local = v.get("islocal").is_some_and(|b| b.eq_ignore_ascii_case("true"));
+        let (x, y) = (num("x"), num("y"));
+        let by = [x.unwrap_or(0.0), y.unwrap_or(0.0)];
+        let kind = row.arg(2);
+        let ease = row.arg(4).to_string();
+        let Some(o) = self.object(name) else {
+            self.unknown.insert(format!("object {name}"));
+            return false;
+        };
+        let here = o.pos;
+        // Unless "islocal", a position is the screen's, not the layer's.
+        let there = if local { [x.unwrap_or(here[0]), y.unwrap_or(here[1])] } else { [x.map_or(here[0], |x| x - lx), y.map_or(here[1], |y| y - ly)] };
+        let motion = match kind {
+            "MoveTo" => Motion::Move { from: here, to: there },
+            "MoveFrom" => Motion::Move { from: there, to: here },
+            "MoveBy" | "MoveAdd" => Motion::Move { from: here, to: [here[0] + by[0], here[1] + by[1]] },
+            "PunchPosition" => Motion::Punch(by),
+            "PunchScale" => Motion::PunchScale(by),
+            "ShakePosition" => Motion::Shake(by),
+            _ => {
+                self.unknown.insert(format!("tween {kind}"));
+                return false;
+            }
+        };
+        let mut len = num("time").unwrap_or(1.0);
+        if let (Some(sp), Motion::Move { from, to }) = (num("speed").filter(|s| *s > 0.0), motion) {
+            len = (to[0] - from[0]).hypot(to[1] - from[1]) / sp;
+        }
+        o.tween(Tween { motion, ease, delay: num("delay").unwrap_or(0.0), t: 0.0, len, waits });
+        true
+    }
+
+    fn set_face(&mut self, key: Option<String>, rect: Option<[f32; 4]>) {
+        self.face_rect = rect.filter(|_| key.is_some());
+        self.face = key;
     }
 
     /// Name and face icon of a row's speaker: a Character row, or a name in Arg1
     /// of a text row.
     fn speak(&mut self, row: &Row) {
         let who = row.arg(1).to_string();
-        let mut pattern = row.arg(2).to_string();
-        let mut char_name = who.clone();
-        if let Some(rest) = pattern.strip_prefix("<Character=") {
-            if let Some((c, p)) = rest.split_once('>') {
-                char_name = c.to_string();
-                pattern = p.to_string();
-            }
-        }
-        if let Some(def) = self.scen.char_pattern(&char_name, &pattern).cloned() {
+        let (char_name, pattern) = character_of(row);
+        if let Some(def) = self.scen.char_pattern(&char_name, &pattern) {
             let shown = if who != char_name || def.name_text.is_empty() { who.clone() } else { def.name_text.clone() };
             // Parameters are filled in first, then the result is localized
             // (the Localize sheet maps the default player name per language).
             let name = text::subst_params(self.scen.loc(&shown, self.lang), &self.params);
             let name = self.scen.loc(&name, self.lang).to_string();
             self.name = text::plain(&text::parse(&name, &self.params));
-            self.face = if def.icon_file.is_empty() {
-                None
+            let folders = ["texture/character/", "texture/"];
+            if let Some(r) = def.icon_rect {
+                let key = self.picture(&def.file, &def.sub, &def.file_type, &folders);
+                self.set_face(key, Some(r));
+            } else if def.icon_file.is_empty() {
+                self.set_face(None, None);
             } else {
-                self.picture(&def.icon_file, &def.icon_sub, "Dicing", &["texture/character/", "texture/"])
-            };
+                let key = self.picture(&def.icon_file, &def.icon_sub, "Dicing", &folders);
+                self.set_face(key, None);
+            }
         } else {
             let name = text::subst_params(self.scen.loc(&who, self.lang), &self.params);
             self.name = self.scen.loc(&name, self.lang).to_string();
-            self.face = None;
+            self.set_face(None, None);
         }
     }
 
     fn text_row(&mut self, row: &Row) {
         let raw = row.text_in(self.lang).to_string();
-        if !row.arg(1).is_empty() {
+        // A row that only repeats who is speaking keeps the expression shown before it.
+        let same = row.cmd == "Character" && self.speaker_row.as_ref().is_some_and(|s| {
+            let ((a, p), (b, _)) = (character_of(row), character_of(s));
+            p.is_empty() && a == b && row.arg(1) == s.arg(1) && self.scen.char_pattern(&a, "").is_some_and(|d| !d.file.is_empty())
+        });
+        if same {
+        } else if !row.arg(1).is_empty() {
             self.speak(row);
             self.speaker_row = Some(row.clone());
         } else if row.cmd.is_empty() && !raw.is_empty() {
             self.name.clear();
-            self.face = None;
+            self.set_face(None, None);
             self.speaker_row = None;
         }
         if raw.is_empty() {
-            if row.page.eq_ignore_ascii_case("Next") {
+            if row.page.eq_ignore_ascii_case("Next") || row.page.eq_ignore_ascii_case("BrPage") {
                 self.clear_next = true;
             }
             return;
@@ -1142,39 +1342,50 @@ impl Engine {
 
     /// Everything to draw on the stage, bottom to top.
     pub fn stage(&mut self) -> Vec<StageItem> {
-        let mut order: Vec<(i32, String)> = self
+        let place = |n: &String| self.scen.layers.iter().position(|l| l.name == *n);
+        let mut order: Vec<_> = self
             .layers
-            .keys()
-            .map(|n| {
-                let o = if *n == self.bg_layer {
-                    i32::MIN
-                } else {
-                    self.scen.layers.iter().find(|l| &l.name == n).map(|l| l.order).unwrap_or(0)
-                };
-                (o, n.clone())
+            .iter()
+            .map(|(n, l)| {
+                let i = place(n);
+                (if *n == self.bg_layer { i32::MIN } else { i.map_or(0, |i| self.scen.layers[i].order) }, i, n, l)
             })
             .collect();
-        order.sort();
+        order.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+        let plain = crate::scenario::LayerDef { scale_x: 1.0, scale_y: 1.0, ..Default::default() };
         let mut out = Vec::new();
-        for (_, n) in order {
-            let l = &self.layers[&n];
-            for (s, old) in [(&l.old, true), (&l.cur, false)] {
-                if let Some(s) = s {
-                    let a = if s.fade_len > 0.0 {
-                        let t = s.fade / s.fade_len;
-                        if old {
-                            1.0 - t
-                        } else {
-                            t
-                        }
-                    } else if old {
-                        0.0
-                    } else {
-                        1.0
-                    };
-                    if a > 0.0 {
-                        out.push(StageItem { key: s.pic.key.clone(), x: s.pic.x, y: s.pic.y, scale: s.pic.scale, align: s.pic.align.clone(), alpha: a });
+        for (order, i, _, st) in order {
+            let l = i.map_or(&plain, |i| &self.scen.layers[i]);
+            for s in st.all() {
+                let a = &s.anim;
+                let about = [l.x + l.scale_x * (s.pos[0] + a.off[0]), l.y + l.scale_y * (s.pos[1] + a.off[1])];
+                let mut show = |p: &Pic, alpha: f32| {
+                    if alpha <= 0.0 || self.blank.contains(&p.key) {
+                        return;
                     }
+                    out.push(StageItem {
+                        key: p.key.clone(),
+                        x: about[0] + l.scale_x * (p.x - l.x),
+                        y: about[1] + l.scale_y * (p.y - l.y),
+                        scale: p.scale * l.scale_x,
+                        align: p.align.clone(),
+                        alpha,
+                        stretch: a.size,
+                        about,
+                        flip: l.flip_x && !p.key.starts_with("obj/"),
+                        ui: l.ui,
+                        order,
+                        rule: s.rule(),
+                        age: a.age,
+                        once: p.once,
+                    });
+                };
+                match &a.over {
+                    Some((old, t, len)) => {
+                        show(old, a.alpha);
+                        show(&s.pic, a.alpha * (t / len));
+                    }
+                    None => show(&s.pic, a.alpha),
                 }
             }
         }
@@ -1186,8 +1397,18 @@ impl Engine {
     pub fn snapshot(&self, row: usize) -> Snapshot {
         let mut layers = self.layers.clone();
         for l in layers.values_mut() {
-            l.old = None;
+            l.old.clear();
+            l.objs.retain(|o| !o.anim.gone);
+            if l.cur.as_ref().is_some_and(|c| c.anim.gone) {
+                l.cur = None;
+            }
+            for s in l.cur.iter_mut().chain(&mut l.objs) {
+                s.settle();
+            }
         }
+        layers.retain(|_, l| l.cur.is_some() || !l.objs.is_empty());
+        let mut zoom = self.zoom;
+        zoom.settle();
         Snapshot {
             row,
             params: self.params.clone(),
@@ -1201,7 +1422,9 @@ impl Engine {
             text: text::plain(&self.glyphs),
             name: self.name.clone(),
             date: String::new(),
-            sheet: self.scen.rows.get(row).map(|r| r.sheet.clone()).unwrap_or_default(),
+            sheet: self.scen.rows.sheet(row).to_string(),
+            zoom,
+            event: self.event,
         }
     }
 
@@ -1224,12 +1447,20 @@ impl Engine {
         self.reset_stage();
         self.params = s.params.clone();
         self.layers = s.layers.clone();
-        for l in self.layers.values_mut() {
-            if let Some(c) = &mut l.cur {
-                c.alpha = 1.0;
-                c.fade_len = 0.0;
+        // Saves made before sprites were objects of their own have them as `cur`, unnamed.
+        let sprites: Vec<String> = self.layers.keys().filter(|n| self.is_kind(n, "Sprite")).cloned().collect();
+        for (n, l) in &mut self.layers {
+            if let Some(c) = l.cur.as_mut().filter(|c| c.name.is_empty()) {
+                if sprites.contains(n) {
+                    c.name = c.label.clone();
+                    l.objs.extend(l.cur.take());
+                } else {
+                    c.name = "BG".into();
+                }
             }
         }
+        self.zoom = s.zoom;
+        self.event = s.event;
         self.window = s.window.clone();
         self.window_on = s.window_on;
         self.menu_on = s.menu_on;
@@ -1249,17 +1480,15 @@ impl Engine {
     /// Recreate the If nesting at `pc` after a load (scan from the sheet start).
     fn rebuild_if_stack(&mut self) {
         self.if_stack.clear();
-        let sheet = match self.scen.rows.get(self.pc) {
-            Some(r) => r.sheet.clone(),
-            None => return,
-        };
+        let rows = &self.scen.rows;
+        let sheet = rows.sheet(self.pc);
         let mut i = self.pc;
-        while i > 0 && self.scen.rows[i - 1].sheet == sheet {
+        while i > 0 && rows.sheet(i - 1) == sheet {
             i -= 1;
         }
         let mut depth = 0i32;
-        for r in &self.scen.rows[i..self.pc] {
-            match r.cmd.as_str() {
+        for r in i..self.pc {
+            match rows.cmd(r) {
                 "If" => depth += 1,
                 "EndIf" => depth -= 1,
                 _ => {}
@@ -1268,5 +1497,15 @@ impl Engine {
         for _ in 0..depth.max(0) {
             self.if_stack.push((true, true));
         }
+    }
+}
+
+/// The character a row is about and the pattern it asks for. The name shown
+/// may differ from the character: "<Character=who>pattern" in Arg2.
+fn character_of(row: &Row) -> (String, String) {
+    let pattern = row.arg(2);
+    match pattern.strip_prefix("<Character=").and_then(|r| r.split_once('>')) {
+        Some((c, p)) => (c.to_string(), p.to_string()),
+        None => (row.arg(1).to_string(), pattern.to_string()),
     }
 }

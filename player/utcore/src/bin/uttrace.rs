@@ -54,7 +54,7 @@ fn main() {
         // UTROWS=1 prints each script row with the time it ran, for comparing pacing.
         if std::env::var_os("UTROWS").is_some() {
             for (pc, line, cmd) in e.trace_rows.as_mut().map(|t| t.drain(..).collect::<Vec<_>>()).unwrap_or_default() {
-                eprintln!("{clock:.2} {}:{} {cmd}", e.scen.rows.get(pc).map(|r| r.sheet.as_str()).unwrap_or(""), line + 1);
+                eprintln!("{clock:.2} {}:{} {cmd}", e.scen.rows.sheet(pc), line + 1);
             }
         }
         // A page that continues by itself types first; a player's tap finishes it (the
@@ -80,8 +80,8 @@ fn main() {
             e.stage().iter().filter(|s| s.alpha > 0.0).map(|s| json!([s.key, r(s.x), r(s.y), r(s.scale)])).collect();
         // Where each layer's target picture sits, as the renderer places it: centre from the middle of the
         // 1920x1080 stage (y up) and size.
-        let pics: Vec<(String, utcore::engine::Pic)> =
-            e.layers.iter().filter_map(|(n, l)| l.cur.as_ref().map(|s| (n.clone(), s.pic.clone()))).collect();
+        let pics: Vec<(String, utcore::stage::Pic)> =
+            e.layers.iter().flat_map(|(n, l)| l.live().map(|s| (n.clone(), s.pic.clone()))).collect();
         let boxes: Vec<Value> = pics
             .into_iter()
             .map(|(layer, p)| {
@@ -99,11 +99,11 @@ fn main() {
             "text": if kind == "page" { text::plain(&e.glyphs) } else { String::new() },
             "face": e.face,
             "box": boxes, "win": e.window_on, "menu": e.menu_on, "bg": stage,
-            "cur": e.layers.values().filter_map(|l| l.cur.as_ref()).map(|s| s.pic.key.clone()).collect::<Vec<_>>(),
+            "cur": e.layers.values().flat_map(|l| l.live()).map(|s| s.pic.key.clone()).collect::<Vec<_>>(),
             "bgm": e.bgm.as_ref().map(|b| b.0.clone()), "bgmv": e.bgm.as_ref().map(|b| b.1), "audio": audio,
             "choices": e.choices.iter().map(|c| c.text.clone()).collect::<Vec<_>>(),
             "params": params,
-            "rows": e.trace_rows.as_mut().map(|t| t.drain(..).map(|(pc, l, c)| format!("{}:{} {}", e.scen.rows.get(pc).map(|r| r.sheet.as_str()).unwrap_or(""), l + 1, c)).collect::<Vec<_>>()).unwrap_or_default(),
+            "rows": e.trace_rows.as_mut().map(|t| t.drain(..).map(|(pc, l, c)| format!("{}:{} {}", e.scen.rows.sheet(pc), l + 1, c)).collect::<Vec<_>>()).unwrap_or_default(),
         });
         println!("{line}");
         audio.clear();

@@ -5,6 +5,8 @@
 //! and calls `SDL_main`, which opens `game.pak` from the APK assets.
 
 mod audio;
+mod film;
+mod mpeg1;
 mod ut;
 
 use lmcore::engine::{AudioCmd, DrawItem, DrawKind};
@@ -362,7 +364,8 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     let video = sdl.video()?;
     let mut pak = open_pak(path)?;
     if ut::is_utage(&mut pak) {
-        return ut::run(&sdl, pak);
+        let again = path.map(String::from);
+        return ut::run(&sdl, pak, std::sync::Arc::new(move || open_pak(again.as_deref()).ok()));
     }
     let pak = Rc::new(RefCell::new(pak));
     let font_data = pak.borrow_mut().read("font.ttf").ok_or("pack has no font.ttf")?;
