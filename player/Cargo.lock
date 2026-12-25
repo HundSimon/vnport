@@ -1054,12 +1054,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "uscore"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vnpak",
+]
+
+[[package]]
 name = "utcore"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "vnpak",
+ "vnunity",
 ]
 
 [[package]]
@@ -1114,6 +1124,13 @@ dependencies = [
  "raw-window-handle",
  "sdl2",
  "wgpu",
+]
+
+[[package]]
+name = "vnunity"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

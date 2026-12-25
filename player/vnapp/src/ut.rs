@@ -1363,7 +1363,7 @@ pub fn run(sdl: &sdl2::Sdl, mut game: Game) -> Result<(), String> {
     });
     app.desktop = !ANDROID && std::env::var("UT_MOBILE").is_err();
     let fullscreen = if app.desktop { app.e.sys.fullscreen && fixed.is_none() } else { !app.e.sys.show_bars };
-    let mut h = Host::new(sdl, Setup { title, size: (gw, gh), window, fullscreen })?;
+    let mut h = Host::new(sdl, Setup { title, size: (gw, gh), window, fullscreen, linear: false })?;
 
     let budget = if ANDROID { 160 << 20 } else { 512 << 20 };
     let gfx = Gfx { images: Images::new(budget), glyphs: Glyphs::default(), atlases: HashMap::new(), linear: app.linear, films: Films::new(game.open), rules: HashMap::new() };

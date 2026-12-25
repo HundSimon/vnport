@@ -156,6 +156,8 @@ pub struct Setup {
     /// The window's size in points.
     pub window: (u32, u32),
     pub fullscreen: bool,
+    /// Whether colours blend as light, as in games made that way.
+    pub linear: bool,
 }
 
 pub struct Host {
@@ -230,7 +232,7 @@ impl Host {
         if s.fullscreen {
             wb.fullscreen_desktop();
         }
-        let r = vnrender::open(&mut wb, log)?;
+        let r = vnrender::open(&mut wb, s.linear, log)?;
         log(&format!("vnplayer: drawing with {}", r.name()));
         video.text_input().stop();
         Ok(Host { r, mixer, events: sdl.event_pump()?, clock: Clock::new(sdl.timer()?), video, size: s.size, fullscreen: s.fullscreen, _sound: sound })

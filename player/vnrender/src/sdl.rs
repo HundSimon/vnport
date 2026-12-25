@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Drawing with SDL's own 2D renderer. It runs on anything, down to OpenGL ES 2.
 
-use crate::{Blend, IRect, Quad, Renderer, Tex};
+use crate::{Blend, Effect, IRect, Point, Quad, Renderer, Tex};
 use sdl2::pixels::{Color, PixelFormatEnum};
 use sdl2::rect::Rect;
 use sdl2::render::{BlendMode, Canvas, Texture, TextureCreator};
@@ -19,6 +19,14 @@ pub struct Sdl {
 
 fn rect(r: IRect) -> Rect {
     Rect::new(r.x, r.y, r.w.max(1) as u32, r.h.max(1) as u32)
+}
+
+/// SDL cannot multiply a texture by its own alpha, so the last three are only near.
+fn blend_mode(b: Blend) -> BlendMode {
+    match b {
+        Blend::Alpha | Blend::Premul | Blend::Multiply => BlendMode::Blend,
+        Blend::Add | Blend::Screen => BlendMode::Add,
+    }
 }
 
 impl Sdl {
@@ -69,6 +77,9 @@ impl Renderer for Sdl {
     }
     fn max_texture(&self) -> u32 {
         self.max
+    }
+    fn linear(&self) -> bool {
+        false
     }
 
     fn texture(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<Tex> {
@@ -122,10 +133,7 @@ impl Renderer for Sdl {
         if q.dst.w <= 0 || q.dst.h <= 0 {
             return;
         }
-        let blend = match q.blend {
-            Blend::Alpha => BlendMode::Blend,
-            Blend::Add => BlendMode::Add,
-        };
+        let blend = blend_mode(q.blend);
         let [r, g, b, a] = q.color;
         let Some(tex) = q.tex else {
             self.canvas.set_blend_mode(blend);
@@ -143,6 +151,44 @@ impl Renderer for Sdl {
         } else {
             self.canvas.copy(t, src, dst)
         };
+    }
+    fn mesh(&mut self, tex: Option<Tex>, points: &[Point], corners: &[u32], blend: Blend) {
+        use sdl2::sys::{SDL_Color, SDL_FPoint, SDL_RenderGeometry, SDL_Vertex};
+        let mut raw = std::ptr::null_mut();
+        if let Some(tex) = tex {
+            let Some(t) = self.tex.get_mut(&tex.0) else { return };
+            t.set_blend_mode(blend_mode(blend));
+            t.set_color_mod(255, 255, 255);
+            t.set_alpha_mod(255);
+            raw = t.raw();
+        } else {
+            self.canvas.set_blend_mode(blend_mode(blend));
+        }
+        let premul = !matches!(blend, Blend::Alpha | Blend::Add);
+        let vertices: Vec<SDL_Vertex> = points
+            .iter()
+            .map(|p| {
+                let a = p.color[3];
+                let c = |i: usize| ((if premul && a > 0.0 { p.color[i] / a } else { p.color[i] }).clamp(0.0, 1.0) * 255.0).round() as u8;
+                SDL_Vertex {
+                    position: SDL_FPoint { x: p.at[0], y: p.at[1] },
+                    color: SDL_Color { r: c(0), g: c(1), b: c(2), a: (a.clamp(0.0, 1.0) * 255.0).round() as u8 },
+                    tex_coord: SDL_FPoint { x: p.uv[0], y: p.uv[1] },
+                }
+            })
+            .collect();
+        let corners: Vec<i32> = corners.iter().map(|&c| c as i32).collect();
+        // SAFETY: SDL reads this many of each and checks the corners.
+        unsafe { SDL_RenderGeometry(self.canvas.raw(), raw, vertices.as_ptr(), vertices.len() as i32, corners.as_ptr(), corners.len() as i32) };
+    }
+    /// Without programs of its own, SDL's renderer shows the picture unchanged.
+    fn effect(&mut self, e: &Effect, src: Option<Tex>, _area: Option<[Point; 4]>) {
+        let Some(src) = src.filter(|_| matches!(e, Effect::Blur { .. } | Effect::Split { .. })) else { return };
+        let (w, h) = match self.target.and_then(|t| self.tex.get(&t.0)) {
+            Some(t) => (t.query().width, t.query().height),
+            None => self.size(),
+        };
+        self.draw(&Quad::new(src, IRect::new(0, 0, w as i32, h as i32)));
     }
     fn read(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let (w, h) = match self.target.and_then(|t| self.tex.get(&t.0)) {

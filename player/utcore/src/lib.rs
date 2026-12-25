@@ -14,7 +14,7 @@ mod kc;
 pub mod scenario;
 pub mod stage;
 pub mod text;
-pub mod ui;
+pub use vnunity as ui;
 
 pub use app::{App, Request};
 pub use engine::{AudioCmd, Engine, Res, Wait};

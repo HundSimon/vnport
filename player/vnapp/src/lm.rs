@@ -380,7 +380,7 @@ pub fn run(sdl: &sdl2::Sdl, mut game: Game) -> Result<(), String> {
     // As large as fits, but not larger than the game's own picture.
     let fit = vnhost::desktop_size(sdl).map_or(1.0, |(w, h)| (w * 0.9 / gw as f32).min(h * 0.9 / gh as f32).min(1.0));
     let window = ((gw as f32 * fit) as u32, (gh as f32 * fit) as u32);
-    let mut h = Host::new(sdl, Setup { title, size: (gw as f32, gh as f32), window, fullscreen: ANDROID })?;
+    let mut h = Host::new(sdl, Setup { title, size: (gw as f32, gh as f32), window, fullscreen: ANDROID, linear: false })?;
 
     let pak = Rc::new(RefCell::new(game.pak));
     let e = Engine::new(Box::new(Machine { pak: pak.clone(), font: font.clone(), mixer: h.mixer.clone(), save_dir: save_dir.clone() }))?;

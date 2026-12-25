@@ -7,5 +7,6 @@ description = "Player for visual novels built with the Utage engine for Unity (d
 
 [dependencies]
 vnpak = { path = "../vnpak" }
+vnunity = { path = "../vnunity" }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

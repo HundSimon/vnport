@@ -72,7 +72,7 @@ fn main() -> Result<(), String> {
     let mut base: Vec<(&str, Vec<u8>)> = Vec::new();
     for name in ["sdl", "vulkan", "gl"] {
         std::env::set_var("VNPORT_RENDERER", name);
-        let mut r = vnrender::open(&mut video.window("compare", SIZE.0, SIZE.1), |m| eprintln!("{m}"))?;
+        let mut r = vnrender::open(&mut video.window("compare", SIZE.0, SIZE.1), false, |m| eprintln!("{m}"))?;
         println!("{name}: {}", r.name());
         let got = scene(r.as_mut());
         for ((what, a), (_, b)) in got.iter().zip(&base) {

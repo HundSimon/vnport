@@ -1,0 +1,9 @@
+[package]
+name = "vnunity"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Unity UI scenes for the player's Unity engines: the tree, its layout and what is under the pointer"
+
+[dependencies]
+serde_json = "1"

@@ -2,7 +2,8 @@
 //! Drawing for the players: textures and quads on the window or on a texture.
 //!
 //! Engines and frontends only see `Renderer`. Coordinates are pixels of the
-//! current target, y down; colours are 8-bit sRGB values, blended as they are.
+//! current target, y down; colours are 8-bit sRGB values. They are blended as
+//! they are, or as light when the renderer was opened with `linear`.
 
 mod gpu;
 mod sdl;
@@ -32,6 +33,57 @@ pub enum Blend {
     #[default]
     Alpha,
     Add,
+    /// The next three first multiply the texture's colour by its alpha. The
+    /// tint is not: with an alpha of 0 it adds light.
+    Premul,
+    /// Darkens what is below.
+    Multiply,
+    /// Lightens what is below.
+    Screen,
+}
+
+/// A corner of a triangle in a mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    /// Place on the target, and how far away it is, which only matters to how
+    /// the texture is stretched in between: 1 everywhere for a flat picture.
+    pub at: [f32; 3],
+    /// 0 to 1 over the texture.
+    pub uv: [f32; 2],
+    /// Multiplied into the texture. Light, not sRGB, on a linear renderer.
+    pub color: [f32; 4],
+}
+
+/// Something a small program on the GPU paints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Effect {
+    /// One round of blurring: the mean of four places this many pixels off.
+    Blur { offset: f32 },
+    /// Pulls the colours apart, more so further from the centre.
+    Split { center: [f32; 2], strength: f32, falloff: f32 },
+    /// Dark or coloured edges over the picture that is there.
+    Vignette { center: [f32; 2], color: [f32; 3], intensity: f32, smoothness: f32, aspect: f32 },
+    /// Drifting steam. The texture coordinates are its own, y up.
+    Fog { color: [f32; 3], density: f32, haze: f32, noise_scale: f32, rise: f32, sway: f32, fade: [f32; 2] },
+    /// Eyelids closing over the picture; 0 is open for each and 1 is shut.
+    Eyelids { upper: f32, lower: f32, meet: f32, curvature: f32, softness: f32 },
+}
+
+/// sRGB, 0 to 1, as light.
+pub fn to_light(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn from_light(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c.max(0.0) * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// A rectangle to draw: a texture, or a flat colour without one.
@@ -81,6 +133,8 @@ pub trait Renderer {
     fn size(&self) -> (u32, u32);
     /// Largest texture side.
     fn max_texture(&self) -> u32;
+    /// Whether colours blend as light. SDL's renderer never does.
+    fn linear(&self) -> bool;
 
     /// A picture from RGBA bytes.
     fn texture(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<Tex>;
@@ -98,6 +152,12 @@ pub trait Renderer {
     /// Only draw inside this rectangle; an empty one hides everything.
     fn clip(&mut self, clip: Option<IRect>);
     fn draw(&mut self, q: &Quad);
+    /// Triangles; every three numbers in `corners` are one.
+    fn mesh(&mut self, tex: Option<Tex>, points: &[Point], corners: &[u32], blend: Blend);
+    /// Paint an effect. `src` is the picture for those that change one, and
+    /// `area` is where, as two triangles in the order top left, top right,
+    /// bottom left, bottom right; None is the whole target.
+    fn effect(&mut self, e: &Effect, src: Option<Tex>, area: Option<[Point; 4]>);
     /// The pixels of the current target: width, height, RGBA.
     fn read(&mut self) -> Option<(u32, u32, Vec<u8>)>;
     /// Show the window's picture.
@@ -130,7 +190,8 @@ fn trust_vulkan() -> bool {
 
 /// Make the window and what draws on it: Vulkan, or else OpenGL ES 3, or else
 /// SDL's own renderer. VNPORT_RENDERER=vulkan, gl or sdl asks for one of them.
-pub fn open(window: &mut WindowBuilder, log: Log) -> Result<Box<dyn Renderer>, String> {
+/// `linear` asks for colours that blend as light, as in games made that way.
+pub fn open(window: &mut WindowBuilder, linear: bool, log: Log) -> Result<Box<dyn Renderer>, String> {
     use wgpu::Backends;
     // On Android SDL would put its own OpenGL on every window, and a window
     // takes only one. Its renderer adds that later, if it comes to that. The
@@ -146,7 +207,7 @@ pub fn open(window: &mut WindowBuilder, log: Log) -> Result<Box<dyn Renderer>, S
         if !asked && (!want.is_empty() || (name == "vulkan" && !trust_vulkan())) {
             continue;
         }
-        match gpu::Gpu::new(window, backend, asked, log) {
+        match gpu::Gpu::new(window, backend, asked, linear, log) {
             Ok(g) => return Ok(Box::new(g)),
             Err((w, e)) => {
                 log(&format!("no {name}: {e}"));
@@ -155,4 +216,17 @@ pub fn open(window: &mut WindowBuilder, log: Log) -> Result<Box<dyn Renderer>, S
         }
     }
     Ok(Box::new(sdl::Sdl::new(window)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_and_back() {
+        for i in 0..=255 {
+            let c = i as f32 / 255.0;
+            assert!((from_light(to_light(c)) - c).abs() < 1e-5);
+        }
+    }
 }
