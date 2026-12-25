@@ -42,6 +42,8 @@ pub struct RectT {
     pub size: [f32; 2],
     pub pivot: [f32; 2],
     pub scale: [f32; 2],
+    /// Turned half way round (a rotation of 180 degrees in the plane).
+    pub turned: bool,
     /// Plain Transform (no RectTransform): only the local position counts.
     pub plain: bool,
     pub pos: [f32; 2],
@@ -198,6 +200,7 @@ impl Ui {
                 apos: f2(&r["apos"]),
                 size: f2(&r["size"]),
                 pivot: if plain { [0.5, 0.5] } else { f2(&r["pivot"]) },
+                turned: r["rot"][2].as_f64().is_some_and(|z| z.abs() > 0.999),
                 scale: {
                     let s = f2(&r["scale"]);
                     if s == [0.0, 0.0] && r["scale"].is_null() {
@@ -607,6 +610,7 @@ impl Ui {
             }
         }
         self.apply_scale(n);
+        self.apply_turn(n);
     }
 
     /// Scale a laid-out subtree about the node's pivot (its localScale).
@@ -637,6 +641,27 @@ impl Ui {
                 nd.world.w = -nd.world.w;
             }
             stack.extend(self.nodes[k].children.iter().copied());
+        }
+    }
+
+    /// Turn a laid-out subtree half way round the node's pivot. Only places
+    /// move: a picture is still drawn upright, which is right for one turned
+    /// twice, such as a page icon inside its root.
+    fn apply_turn(&mut self, n: NodeId) {
+        if !self.nodes[n].rect.turned || self.is_root_canvas(n) {
+            return;
+        }
+        let w = self.nodes[n].world;
+        let pv = self.nodes[n].rect.pivot;
+        let about = (w.x + w.w * pv[0], w.y + w.h * (1.0 - pv[1]));
+        let mut stack = vec![n];
+        while let Some(k) = stack.pop() {
+            let nd = &mut self.nodes[k];
+            nd.world = turn(nd.world, about);
+            if k != n {
+                nd.clip = nd.clip.map(|c| turn(c, about));
+            }
+            stack.extend(nd.children.iter().copied());
         }
     }
 
@@ -671,6 +696,7 @@ impl Ui {
             }
         }
         self.apply_scale(n);
+        self.apply_turn(n);
     }
 
     /// Lay out a prefab on its own: its parent's centre is at `at`, and one
@@ -1067,6 +1093,11 @@ pub fn place(r: &RectT, parent: Rect) -> Rect {
     Rect { x: px - w * r.pivot[0], y: py - h * (1.0 - r.pivot[1]), w, h }
 }
 
+/// A rect turned half way round a point.
+fn turn(r: Rect, (x, y): (f32, f32)) -> Rect {
+    Rect { x: 2.0 * x - r.x - r.w, y: 2.0 * y - r.y - r.h, ..r }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,5 +1109,20 @@ mod tests {
         let c = RectT { amin: [0.5, 0.5], amax: [0.5, 0.5], size: [100.0, 50.0], apos: [10.0, 20.0], pivot: [0.5, 0.5], scale: [1.0, 1.0], ..Default::default() };
         let r = place(&c, p);
         assert_eq!((r.x, r.y, r.w, r.h), (920.0, 495.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn an_icon_turned_twice_follows_the_text() {
+        let icon = {
+            let root = RectT { amin: [0.5; 2], amax: [0.5; 2], size: [100.0; 2], pivot: [0.5; 2], ..Default::default() };
+            let kid = RectT { apos: [-40.0, -30.0], size: [32.0; 2], pivot: [1.0; 2], ..root.clone() };
+            let r = place(&root, Rect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 });
+            let k = place(&kid, r);
+            // The child turns about its own corner, then with its root about the middle.
+            let k = turn(k, (k.x + k.w, k.y));
+            turn(k, (r.x + r.w / 2.0, r.y + r.h / 2.0))
+        };
+        // Right of the end of the text at (100, 100), and standing on its line.
+        assert_eq!(icon, Rect { x: 108.0, y: 70.0, w: 32.0, h: 32.0 });
     }
 }

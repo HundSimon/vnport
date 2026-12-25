@@ -401,7 +401,14 @@ impl App {
     }
 
     /// The progress shown over the chapter menu.
-    fn show_progress(&mut self, on: bool) {
+    pub(crate) fn show_progress(&mut self, on: bool) {
+        for r in self.refresh_progress() {
+            self.set_shown(r, on);
+        }
+    }
+
+    /// Bring the numbers of the chapter progress up to date; its roots.
+    pub(crate) fn refresh_progress(&mut self) -> Vec<NodeId> {
         let mut roots = Vec::new();
         for n in 0..self.ui.nodes.len() {
             if self.ui.nodes[n].dead {
@@ -422,9 +429,16 @@ impl App {
                 }
             }
         }
-        for r in roots {
-            self.set_shown(r, on);
+        for &r in &roots {
+            // The captions' boxes reach over the chapter buttons below them,
+            // which on a touch screen feels like a button that is half dead.
+            for t in self.ui.descendants_with(r, "Text") {
+                for c in self.ui.nodes[t].comps.iter_mut().filter(|c| c.kind == "Text") {
+                    c.data["m_RaycastTarget"] = 0.into();
+                }
+            }
         }
+        roots
     }
 
     /// Leave the scene that is playing and go on from a label, keeping the parameters.

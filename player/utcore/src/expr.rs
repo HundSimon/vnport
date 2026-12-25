@@ -79,13 +79,6 @@ fn lex(s: &str) -> Vec<Tok> {
             }
             out.push(Tok::Str(t));
             i = j + 1;
-        } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
-            let mut j = i;
-            while j < c.len() && (c[j].is_ascii_digit() || c[j] == '.') {
-                j += 1;
-            }
-            out.push(Tok::Num(c[i..j].iter().collect::<String>().parse().unwrap_or(0.0)));
-            i = j;
         } else if let Some(op) = OPS.iter().find(|op| {
             let oc: Vec<char> = op.chars().collect();
             c[i..].starts_with(&oc)
@@ -100,7 +93,14 @@ fn lex(s: &str) -> Vec<Tok> {
             if j == i {
                 j += 1;
             }
-            out.push(Tok::Id(c[i..j].iter().collect()));
+            // A name may start with a digit ("102_Card_302"): only a word that
+            // is a number as a whole is one.
+            let w: String = c[i..j].iter().collect();
+            let digits = w.starts_with(|d: char| d.is_ascii_digit() || d == '.');
+            out.push(match w.parse::<f64>() {
+                Ok(n) if digits => Tok::Num(n),
+                _ => Tok::Id(w),
+            });
             i = j;
         }
     }
@@ -279,5 +279,20 @@ mod tests {
         assert!(eval("n >= 5 && !Epi2", &p).truthy());
         assign("name=\"空午\"", &mut p);
         assert!(eval("name == \"空午\"", &p).truthy());
+    }
+
+    #[test]
+    fn names_that_start_with_a_digit() {
+        let mut p = Params::new();
+        p.insert("102_Card_302".into(), Val::Bool(false));
+        p.insert("102_Card_304".into(), Val::Bool(false));
+        assert!(!eval("102_Card_302", &p).truthy());
+        assert!(!eval("102_Card_302 && 102_Card_304", &p).truthy());
+        assign("102_Card_302 = true", &mut p);
+        assert!(eval("102_Card_302", &p).truthy());
+        assert!(!eval("102_Card_302 && 102_Card_304", &p).truthy());
+        assert_eq!(eval("1.5+2*3", &p), Val::Num(7.5));
+        assert_eq!(eval("4-1", &p), Val::Num(3.0));
+        assert_eq!(eval("-.5", &p), Val::Num(-0.5));
     }
 }

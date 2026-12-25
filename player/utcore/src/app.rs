@@ -55,6 +55,8 @@ pub struct App {
     pub message_text: Option<NodeId>,
     /// Where the renderer's last frame of message text ended (x, baseline).
     pub text_end: Option<(f32, f32)>,
+    /// The script had the chapter progress shown (GuiActive) at the last update.
+    progress_on: bool,
     pub requests: Vec<Request>,
     pub slots: BTreeMap<usize, Snapshot>,
     /// The latest captured game frame (PNG), used for the next save.
@@ -163,6 +165,7 @@ impl App {
             windows: Vec::new(),
             message_text: None,
             text_end: None,
+            progress_on: false,
             requests: Vec::new(),
             thumb: None,
             thumbs: HashMap::new(),
@@ -714,6 +717,13 @@ impl App {
             return;
         }
         let mods = self.e.gui.clone();
+        // The sequel's script shows the progress itself: the numbers are read
+        // as it comes on, which nothing else tells.
+        let progress = mods.get("ChapterProgress").and_then(|m| m.active) == Some(true);
+        if progress && !self.progress_on {
+            self.refresh_progress();
+        }
+        self.progress_on = progress;
         // The scene lists what the script may change.
         let list = self.ui.find_comp("AdvGuiManager").and_then(|m| self.ui.comp(m, "AdvGuiManager")).map(|c| &c.data["guiObjects"]);
         let listed: Vec<NodeId> = list.and_then(|l| l.as_array()).map(|a| a.iter().filter_map(|r| self.ui.ref_node(r)).collect()).unwrap_or_default();
@@ -1295,7 +1305,11 @@ impl App {
             "set_IsSkipUnread" => sy.skip_unread = b,
             "set_IsStopSkipInSelection" => sy.stop_skip_choice = b,
             "set_IsFullScreen" => {
-                sy.fullscreen = b;
+                if self.desktop {
+                    sy.fullscreen = b;
+                } else {
+                    sy.show_bars = !b;
+                }
                 self.requests.push(Request::Fullscreen(b));
             }
             "set_IsMouseWheel" => sy.mouse_wheel = b,
@@ -1347,12 +1361,17 @@ impl App {
                 self.set_toggle(t, v);
             }
         }
-        // Desktop-only options.
-        for (k, t, v) in [("checkFullscreenRoot", "checkFullscreen", sy.fullscreen), ("checkMouseWheelRoot", "checkMouseWheel", sy.mouse_wheel)] {
+        // Desktop options. On a phone, full screen hides the system bars.
+        let full = if self.desktop { sy.fullscreen } else { !sy.show_bars };
+        for (k, t, v) in [("checkFullscreenRoot", "checkFullscreen", full), ("checkMouseWheelRoot", "checkMouseWheel", sy.mouse_wheel)] {
             let toggle = self.ui.ref_node(&c.data[t]);
-            // On a phone they go; elsewhere the game's own layout decides.
-            if let Some(r) = self.ui.ref_node(&c.data[k]).or(toggle).filter(|_| !self.desktop) {
-                self.ui.nodes[r].active = false;
+            // On a phone their lines go where the list closes up behind them.
+            // On a page laid out by hand they would leave a hole: they stay.
+            if let Some(r) = self.ui.ref_node(&c.data[k]).filter(|_| !self.desktop) {
+                let list = self.ui.nodes[r].parent.and_then(|p| self.ui.comp(p, "VerticalLayoutGroup"));
+                if list.is_some_and(|l| l.enabled) {
+                    self.ui.nodes[r].active = false;
+                }
             }
             if let Some(t) = toggle {
                 self.set_toggle(t, v);
@@ -1473,6 +1492,7 @@ impl App {
         if let Some(s) = self.slots.get(&slot).cloned() {
             self.reset_game_ui();
             self.e.restore(&s);
+            self.show_progress(self.e.progress);
             self.open_view("UtageUguiMainGame");
             self.prev_view.clear();
         }

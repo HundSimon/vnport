@@ -128,6 +128,9 @@ pub struct Snapshot {
     /// An event picture is up: characters are not drawn.
     #[serde(default)]
     pub event: bool,
+    /// The chapter progress is on show.
+    #[serde(default)]
+    pub progress: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -158,9 +161,12 @@ pub struct System {
     pub stop_skip_choice: bool,
     #[serde(default)]
     pub first_run_done: bool,
-    /// Desktop only: full screen, and the mouse wheel for backlog/next page.
+    /// Desktop full screen, and the mouse wheel for backlog/next page.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Phones only: keep the system bars in view (full screen is off).
+    #[serde(default)]
+    pub show_bars: bool,
     #[serde(default = "yes")]
     pub mouse_wheel: bool,
     /// Small things the game's own screens remember.
@@ -192,6 +198,7 @@ impl Default for System {
             stop_skip_choice: true,
             first_run_done: false,
             fullscreen: false,
+            show_bars: false,
             mouse_wheel: true,
             prefs: BTreeMap::new(),
         }
@@ -252,6 +259,8 @@ pub struct Engine {
     pub replay: bool,
     pub ended: bool,
     pub messages: Vec<(String, String, String)>,
+    /// The script has the chapter progress on show.
+    pub progress: bool,
     pub start_label: String,
     keys: HashMap<String, Vec<String>>,
     dice: HashMap<String, Dice>,
@@ -344,6 +353,7 @@ impl Engine {
             auto: false,
             auto_t: 0.0,
             page_snap: None,
+            progress: false,
             replay: false,
             ended: false,
             messages: Vec::new(),
@@ -536,6 +546,7 @@ impl Engine {
         self.clear_next = true;
         self.stale = true;
         self.page_snap = None;
+        self.progress = false;
     }
 
     /// Start again from a label with the parameters as they are.
@@ -854,7 +865,15 @@ impl Engine {
                     self.put(&layer, &name, &label, pic, [row.argf(4), row.argf(5)], fade_pic, false);
                 }
             }
-            "SpriteOff" => self.off_all("Sprite", Some(row.arg(1)).filter(|n| !n.is_empty()), fade_pic),
+            "SpriteOff" => {
+                let n = row.arg(1);
+                // Utage 4 takes a layer's name too, when no sprite has it.
+                if n.is_empty() || self.layer_of("Sprite", n).is_some() {
+                    self.off_all("Sprite", Some(n).filter(|n| !n.is_empty()), fade_pic);
+                } else if let Some(l) = self.layers.get_mut(n) {
+                    l.off(None, fade_pic);
+                }
+            }
             "CharacterOff" => {
                 let n = row.arg(1);
                 if n.is_empty() || self.layer_of("Character", n).is_some() {
@@ -964,6 +983,10 @@ impl Engine {
             "ShowMenuButton" => self.menu_on = true,
             "HideMenuButton" => self.menu_on = false,
             "Selection" => {
+                // A page that only offers choices is saved at the first of them.
+                if self.clear_next && self.choices.is_empty() {
+                    self.page_snap = Some(self.snapshot(self.pc - 1));
+                }
                 let cond = row.arg(2);
                 if !cond.is_empty() && !expr::eval(cond, &self.params).truthy() {
                     return;
@@ -1030,6 +1053,11 @@ impl Engine {
                 }
             }
             "SendMessage" | "SendMessageByName" => {
+                match row.arg(1) {
+                    "ChapterProgressOpen" => self.progress = true,
+                    "ChapterProgressClose" => self.progress = false,
+                    _ => {}
+                }
                 self.messages.push((row.arg(1).to_string(), row.arg(2).to_string(), row.arg(3).to_string()));
                 // One game spells it "InputFileld".
                 if cmd == "SendMessage" && row.arg(1).starts_with("InputFi") {
@@ -1425,6 +1453,7 @@ impl Engine {
             sheet: self.scen.rows.sheet(row).to_string(),
             zoom,
             event: self.event,
+            progress: self.progress,
         }
     }
 
@@ -1461,6 +1490,7 @@ impl Engine {
         }
         self.zoom = s.zoom;
         self.event = s.event;
+        self.progress = s.progress;
         self.window = s.window.clone();
         self.window_on = s.window_on;
         self.menu_on = s.menu_on;

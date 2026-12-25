@@ -1519,7 +1519,8 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> 
     let mut wb = video.window(&title, ww, wh);
     wb.position_centered().resizable().allow_highdpi();
     app.desktop = !cfg!(target_os = "android") && std::env::var("UT_MOBILE").is_err();
-    if !app.desktop || (app.e.sys.fullscreen && std::env::var("UT_WINDOW").is_err()) {
+    let full = if app.desktop { app.e.sys.fullscreen && std::env::var("UT_WINDOW").is_err() } else { !app.e.sys.show_bars };
+    if full {
         wb.fullscreen_desktop();
     }
     let window = wb.build().map_err(|e| e.to_string())?;
