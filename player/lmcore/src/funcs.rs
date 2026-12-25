@@ -329,15 +329,15 @@ pub fn call(e: &mut Engine, t: Option<usize>, f: &str, a: &[Operand]) -> Value {
         }
         "FileExists" => {
             let s = arg(e, t, a, 0).to_str();
-            let n = crate::pak::norm(&s);
+            let n = vnpak::norm(&s);
             // Preview menus (.lpm) are packed converted, as name.lpm.json.
             Value::Bool(e.game.images.contains_key(&n) || e.host.exists(&n) || e.host.exists(&format!("{n}.json")))
         }
         "CopyFile" => {
             // Only image copies are meaningful here: a mem: screenshot kept
             // as a save: thumbnail.
-            let from = crate::pak::norm(&arg(e, t, a, 0).to_str());
-            let to = crate::pak::norm(&arg(e, t, a, 1).to_str());
+            let from = vnpak::norm(&arg(e, t, a, 0).to_str());
+            let to = vnpak::norm(&arg(e, t, a, 1).to_str());
             match e.game.images.get(&from).copied() {
                 Some(size) if from.starts_with("mem:") && to.starts_with("save:") && size.0 > 0 && size.1 > 0 => {
                     e.game.images.insert(to.clone(), size);
@@ -424,7 +424,7 @@ pub fn call(e: &mut Engine, t: Option<usize>, f: &str, a: &[Operand]) -> Value {
             let name = arg(e, t, a, 0).to_str().to_string();
             let w = if a.len() > 1 { arg(e, t, a, 1).to_int() as i32 } else { e.game.width };
             let h = if a.len() > 2 { arg(e, t, a, 2).to_int() as i32 } else { e.game.height };
-            let k = crate::pak::norm(&name);
+            let k = vnpak::norm(&name);
             if w <= 0 || h <= 0 {
                 // All three games ask for a 0x0 save thumbnail, which turns
                 // the thumbnail off: keep an empty image.
@@ -446,7 +446,7 @@ pub fn call(e: &mut Engine, t: Option<usize>, f: &str, a: &[Operand]) -> Value {
         }
         "LoadTextFile" => {
             let n = var_name(a.first(), e, t);
-            let p = crate::pak::norm(&arg(e, t, a, 1).to_str());
+            let p = vnpak::norm(&arg(e, t, a, 1).to_str());
             let txt = e.host.read(&p).map(|d| String::from_utf8_lossy(&d).into_owned());
             match txt {
                 Some(s) => {
@@ -505,7 +505,7 @@ pub fn call(e: &mut Engine, t: Option<usize>, f: &str, a: &[Operand]) -> Value {
             }
         }
         "DBLoadTsvFile" => {
-            let p = crate::pak::norm(&arg(e, t, a, 0).to_str());
+            let p = vnpak::norm(&arg(e, t, a, 0).to_str());
             if let Some(d) = e.host.read(&p) {
                 let s = String::from_utf8_lossy(&d).into_owned();
                 let rows: Vec<Vec<String>> = s.lines().map(|l| l.split('\t').map(|x| x.to_string()).collect()).collect();

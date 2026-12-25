@@ -1,0 +1,16 @@
+[package]
+name = "vnhost"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "What every vnport player needs around its engine: window, input, sound, video, pictures, saves"
+
+[dependencies]
+vnpak = { path = "../vnpak" }
+vnrender = { path = "../vnrender" }
+sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures"] }
+serde_json = "1"
+lewton = "0.10"
+png = "0.17"
+fontdue = "0.9"
+libc = "0.2"

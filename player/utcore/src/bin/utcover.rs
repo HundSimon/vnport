@@ -30,7 +30,7 @@ thread_local! {
 }
 
 fn run_inner(path: &str, label: &str, picks: &[usize], rows: &mut BTreeSet<usize>) -> End {
-    let pak = lmcore::Pak::open_file(path).expect("open pak");
+    let pak = vnpak::Pak::open_file(path).expect("open pak");
     let mut e = Engine::new(Box::new(pak)).expect("engine");
     e.trace_rows = Some(Vec::new());
     e.replay = e.scen.scenes.iter().any(|s| s.label == label);
@@ -99,7 +99,7 @@ fn main() {
             }
         }
     }
-    let pak = lmcore::Pak::open_file(&a[1]).expect("open pak");
+    let pak = vnpak::Pak::open_file(&a[1]).expect("open pak");
     let e = Engine::new(Box::new(pak)).expect("engine");
     let start = *e.scen.labels.get(&a[2]).unwrap_or(&0);
     let sheet = e.scen.rows.get(start).map(|r| r.sheet.clone()).unwrap_or_default();

@@ -1,0 +1,9 @@
+[package]
+name = "vnrender"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "2D drawing for vnport's players"
+
+[dependencies]
+sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures"] }

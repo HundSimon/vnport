@@ -429,7 +429,7 @@ pub fn image_key(e: &Engine, src: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let mut n = crate::pak::norm(s);
+    let mut n = vnpak::norm(s);
     if !e.game.images.contains_key(&n) {
         let with = format!("{n}.gal");
         if e.game.images.contains_key(&with) {
@@ -443,7 +443,7 @@ pub fn image_key(e: &Engine, src: &str) -> Option<String> {
 
 /// The LiveCinema timeline a Cinema source names, if it is a .lcm file.
 pub fn cinema_lcm(e: &mut Engine, src: &str) -> Option<Rc<crate::lcm::Lcm>> {
-    let n = crate::pak::norm(src.trim());
+    let n = vnpak::norm(src.trim());
     if !n.ends_with(".lcm") {
         return None;
     }
@@ -465,9 +465,9 @@ pub fn image_size(e: &Engine, src: &str) -> Option<(i32, i32, u32)> {
 /// Natural size of a component (before any WIDTH/HEIGHT override).
 fn natural_size(e: &Engine, c: &Compo) -> (i64, i64) {
     match c.kind {
-        CompoKind::Cinema if crate::pak::norm(&c.prop_str(PR_SOURCE)).ends_with(".lcm") => e
+        CompoKind::Cinema if vnpak::norm(&c.prop_str(PR_SOURCE)).ends_with(".lcm") => e
             .lcms
-            .get(&crate::pak::norm(c.prop_str(PR_SOURCE).trim()))
+            .get(&vnpak::norm(c.prop_str(PR_SOURCE).trim()))
             .and_then(|l| l.as_ref())
             .map(|l| (l.width as i64, l.height as i64))
             .unwrap_or((0, 0)),
@@ -843,7 +843,7 @@ fn center_menu(e: &mut Engine, name: &str) {
 
 fn load_prevmenu(e: &mut Engine, name: &str) {
     let src = e.compos.get(name).map(|c| c.prop_str(PR_SOURCE)).unwrap_or_default();
-    let k = crate::pak::norm(&src);
+    let k = vnpak::norm(&src);
     let data = e.host.read(&format!("{k}.json"));
     let Some(j) = data.and_then(|d| serde_json::from_slice::<J>(&d).ok()) else {
         e.warn(format!("missing preview menu {src}"));
@@ -907,7 +907,7 @@ pub fn play_media(e: &mut Engine, name: &str) {
     let pan = c.int(PR_BALANCE) as f32 / 1000.0;
     let repeat = c.flag(PR_REPEAT);
     let repeat_pos = c.int(PR_REPEATPOS);
-    let path = crate::pak::norm(&src);
+    let path = vnpak::norm(&src);
     if !e.sound_on && !path.is_empty() {
         // Still "play" so PLAYING-based waits behave; the frontend mutes.
     }
@@ -1202,7 +1202,7 @@ pub fn update(e: &mut Engine, dt: u64) {
                     c.rt.started = true;
                     for (_, at, path, v) in l.sounds() {
                         if (at >= prev && at < t) || (first && at == 0) {
-                            let path = crate::pak::norm(&crate::lcm::join(&src, path));
+                            let path = vnpak::norm(&crate::lcm::join(&src, path));
                             e.audio.push(AudioCmd::Play { ch: key(n), path, volume: v * vol, pan: 0.0, repeat: false, repeat_pos: 0 });
                         }
                     }

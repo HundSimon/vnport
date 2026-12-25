@@ -1,39 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SDL frontend for packs made from Utage games (game.json "engine": "utage").
+//! Frontend for packs made from Utage games (game.json "engine": "utage").
 //!
 //! utcore runs the game; this draws the stage and the UI scene, plays the
 //! sound, and turns touches and keys into UI events.
 
-use crate::audio;
-use crate::film::Films;
-use sdl2::event::{Event, WindowEvent};
-use sdl2::keyboard::Keycode;
-use sdl2::mouse::MouseButton;
-use sdl2::pixels::{Color, PixelFormatEnum};
-use sdl2::rect::Rect as SRect;
-use sdl2::render::{BlendMode, Canvas, Texture, TextureCreator};
-use sdl2::video::{Window, WindowContext};
+use crate::ut_script::Script;
+use crate::Game;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use utcore::engine::Wait;
-use utcore::text::Glyph;
 use utcore::stage::StageItem;
+use utcore::text::Glyph;
 use utcore::ui::{color, fnum, NodeId, Rect};
 use utcore::{App, AudioCmd, Request};
-
-pub fn is_utage(pak: &mut lmcore::Pak) -> bool {
-    pak.read("game.json")
-        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-        .is_some_and(|j| j["engine"] == "utage")
-}
-
-struct Img {
-    tex: Texture,
-    w: u32,
-    h: u32,
-    used: u64,
-}
+use vnhost::film::Films;
+use vnhost::glyph::{self, Glyphs};
+use vnhost::image::{decode_png, encode_png, halve, Image, Images, Pixels};
+use vnhost::render::{IRect, Quad, Renderer};
+use vnhost::{audio, Button, Flow, Host, Input, Keycode, Player, Setup, View, ANDROID};
 
 struct Fonts {
     list: Vec<(String, fontdue::Font)>,
@@ -84,15 +69,9 @@ impl Fonts {
 }
 
 struct Gfx {
-    tc: TextureCreator<WindowContext>,
-    imgs: HashMap<String, Img>,
-    bytes: usize,
-    budget: usize,
-    frame: u64,
-    glyphs: HashMap<(usize, char, u32, bool), Option<(Texture, i32, i32, u32, u32, f32)>>,
-    atlases: HashMap<String, (u32, u32, Vec<u8>)>,
-    /// The GPU's texture size limit (old devices: 2048).
-    max_tex: u32,
+    images: Images,
+    glyphs: Glyphs,
+    atlases: HashMap<String, Pixels>,
     /// The original blends in linear light.
     linear: bool,
     films: Films,
@@ -100,78 +79,21 @@ struct Gfx {
     rules: HashMap<String, Vec<f32>>,
 }
 
-/// Halve an RGBA image (2x2 box filter).
-fn halve(w: u32, h: u32, px: &[u8]) -> (u32, u32, Vec<u8>) {
-    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = vec![0u8; (nw * nh * 4) as usize];
-    for y in 0..nh {
-        for x in 0..nw {
-            for c in 0..4 {
-                let mut sum = 0u32;
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
-                    sum += px[((sy * w + sx) * 4 + c) as usize] as u32;
-                }
-                out[((y * nw + x) * 4 + c) as usize] = (sum / 4) as u8;
-            }
-        }
-    }
-    (nw, nh, out)
-}
-
-fn encode_png(w: u32, h: u32, px: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        let mut wr = enc.write_header().ok()?;
-        wr.write_image_data(px).ok()?;
-    }
-    Some(out)
-}
-
-fn decode_png(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(data));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut r = dec.read_info().ok()?;
-    let mut buf = vec![0; r.output_buffer_size()];
-    let info = r.next_frame(&mut buf).ok()?;
-    let px = &buf[..info.buffer_size()];
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => px.to_vec(),
-        png::ColorType::Rgb => px.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => px.chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        png::ColorType::Grayscale => px.iter().flat_map(|p| [*p, *p, *p, 255]).collect(),
-        _ => return None,
-    };
-    Some((info.width, info.height, rgba))
-}
-
-fn sepia(px: &mut [u8]) {
-    for p in px.chunks_mut(4) {
-        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-        p[0] = (0.393 * r + 0.769 * g + 0.189 * b).min(255.0) as u8;
-        p[1] = (0.349 * r + 0.686 * g + 0.168 * b).min(255.0) as u8;
-        p[2] = (0.272 * r + 0.534 * g + 0.131 * b).min(255.0) as u8;
-    }
-}
-
-/// Columns and rows a picture is cut into for a wipe.
-const RULE_GRID: (usize, usize) = (120, 54);
-
 impl Gfx {
     /// A picture by key: "img/..png", "ui/..png", or "dice/..json#pattern";
     /// a "|sepia" suffix gives the sepia-toned version.
-    fn image(&mut self, app: &mut App, key: &str) -> Option<&mut Img> {
-        if !self.imgs.contains_key(key) {
+    fn image(&mut self, r: &mut dyn Renderer, app: &mut App, key: &str) -> Option<Image> {
+        let Gfx { images, atlases, linear, .. } = self;
+        let room = images.budget() / 2;
+        images.get(r, key, || {
             // "|tint:rrggbb": the colour multiplied into the picture before `linear_overlay`.
-            let (key_base, tint) = match key.split_once("|tint:") {
+            let (base, tint) = match key.split_once("|tint:") {
                 Some((b, hex)) => (b, u32::from_str_radix(hex, 16).ok()),
                 None => (key, None),
             };
-            let (base, tone) = match key_base.strip_suffix("|sepia") {
+            let (base, tone) = match base.strip_suffix("|sepia") {
                 Some(b) => (b, true),
-                None => (key_base, false),
+                None => (base, false),
             };
             if std::env::var("UT_DEBUG").is_ok() {
                 eprintln!("load {key}");
@@ -181,9 +103,7 @@ impl Gfx {
                 let slot: usize = rest.split(':').next()?.parse().ok()?;
                 decode_png(&app.thumbs.get(&slot)?.1)?
             } else if let Some((entry, pat)) = base.split_once(".json#") {
-                let entry = format!("{entry}.json");
-                let entry = entry.as_str();
-                self.dice(app, entry, pat)?
+                dice(app, atlases, room, &format!("{entry}.json"), pat)?
             } else {
                 decode_png(&app.e.res.read(base)?)?
             };
@@ -198,74 +118,11 @@ impl Gfx {
                     }
                 }
             }
-            if self.linear && base.starts_with("ui/") {
+            if *linear && base.starts_with("ui/") {
                 linear_overlay(&mut px);
             }
-            let (mut w, mut h) = (w, h);
-            while w > self.max_tex || h > self.max_tex {
-                let r = halve(w, h, &px);
-                (w, h, px) = r;
-            }
-            let mut t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, w, h).ok()?;
-            t.update(None, &px, w as usize * 4).ok()?;
-            t.set_blend_mode(BlendMode::Blend);
-            self.bytes += (w * h * 4) as usize;
-            self.imgs.insert(key.to_string(), Img { tex: t, w, h, used: self.frame });
-            self.evict();
-        }
-        let i = self.imgs.get_mut(key)?;
-        i.used = self.frame;
-        Some(i)
-    }
-
-    /// Assemble a Dicing pattern from its atlas cells.
-    fn dice(&mut self, app: &mut App, entry: &str, pat: &str) -> Option<(u32, u32, Vec<u8>)> {
-        let d = app.e.dice_file(entry)?;
-        let (cell, pad, p) = (d.cell, d.pad, d.patterns.get(pat)?.clone());
-        let inner = cell - pad * 2;
-        let (w, h) = (p.w, p.h);
-        let atlas_key = format!("{}/{}.png", entry.trim_end_matches(".json"), p.atlas.to_lowercase());
-        if !self.atlases.contains_key(&atlas_key) {
-            let a = decode_png(&app.e.res.read(&atlas_key)?)?;
-            let used: usize = self.atlases.values().map(|a| a.2.len()).sum();
-            if used + a.2.len() > self.budget / 2 {
-                self.atlases.clear();
-            }
-            self.atlases.insert(atlas_key.clone(), a);
-        }
-        let (aw, ah, apx) = &self.atlases[&atlas_key];
-        let per = aw / cell;
-        let nx = w.div_ceil(inner);
-        let ny = h.div_ceil(inner);
-        let (fw, fh) = (nx * inner, ny * inner);
-        let mut out = vec![0u8; (fw * fh * 4) as usize];
-        for (k, &ci) in p.cells.iter().enumerate() {
-            if ci == p.clear {
-                continue;
-            }
-            let ci = ci as u32;
-            let (cx, cy) = (k as u32 % nx, k as u32 / nx); // cy from the bottom
-            let (ax, ay) = ((ci % per) * cell + pad, (ci / per) * cell + pad); // ay from the bottom
-            for row in 0..inner {
-                // Row `row` from the top of the cell.
-                let sy = ah - ay - inner + row;
-                let dy = fh - (cy + 1) * inner + row;
-                let s = ((sy * aw + ax) * 4) as usize;
-                let d = ((dy * fw + cx * inner) * 4) as usize;
-                let n = (inner * 4) as usize;
-                if s + n <= apx.len() && d + n <= out.len() {
-                    out[d..d + n].copy_from_slice(&apx[s..s + n]);
-                }
-            }
-        }
-        // Crop to the pattern size: the image sits at the bottom left.
-        let top = fh - h;
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            let s = (((top + y) * fw) * 4) as usize;
-            px.extend_from_slice(&out[s..s + (w * 4) as usize]);
-        }
-        Some((w, h, px))
+            Some((w, h, px))
+        })
     }
 
     /// A rule picture as `RULE_GRID` values from 0 to 1, row by row.
@@ -287,54 +144,76 @@ impl Gfx {
         self.rules.get(key).map(|v| v.as_slice())
     }
 
-    fn evict(&mut self) {
-        if self.bytes <= self.budget {
-            return;
-        }
-        let mut v: Vec<(u64, String)> = self.imgs.iter().map(|(k, i)| (i.used, k.clone())).collect();
-        v.sort();
-        for (used, k) in v {
-            if self.bytes <= self.budget * 3 / 4 || used + 2 >= self.frame {
-                break;
-            }
-            if let Some(i) = self.imgs.remove(&k) {
-                self.bytes -= (i.w * i.h * 4) as usize;
-                unsafe { i.tex.destroy() };
-            }
-        }
-    }
-
-    fn glyph(&mut self, fonts: &Fonts, fi: usize, ch: char, size: u32, dark: bool) -> Option<&mut (Texture, i32, i32, u32, u32, f32)> {
-        let key = (fi, ch, size, dark);
-        if !self.glyphs.contains_key(&key) {
-            let (m, cov) = fonts.list[fi].1.rasterize(ch, size as f32);
-            let g = if m.width == 0 || m.height == 0 {
-                // Keep the advance for spaces.
-                let t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, 1, 1).ok()?;
-                Some((t, 0, 0, 0, 0, m.advance_width))
-            } else {
-                // The original blends text in linear light: the soft edges make light letters
-                // (on dark) heavier and dark letters (on light) thinner than in sRGB.
-                let linear = self.linear;
-                let weight = |a: f32| if !linear { a } else if dark { 1.0 - (1.0 - a).powf(0.55) } else { a.powf(0.55) };
-                let rgba: Vec<u8> = cov.iter().flat_map(|a| [255, 255, 255, (weight(*a as f32 / 255.0) * 255.0) as u8]).collect();
-                let mut t = self.tc.create_texture_static(PixelFormatEnum::ABGR8888, m.width as u32, m.height as u32).ok()?;
-                t.update(None, &rgba, m.width * 4).ok()?;
-                t.set_blend_mode(BlendMode::Blend);
-                Some((t, m.xmin, m.ymin, m.width as u32, m.height as u32, m.advance_width))
-            };
-            if self.glyphs.len() > 6000 {
-                for (_, g) in self.glyphs.drain() {
-                    if let Some(g) = g {
-                        unsafe { g.0.destroy() };
-                    }
-                }
-            }
-            self.glyphs.insert(key, g);
-        }
-        self.glyphs.get_mut(&key).and_then(|g| g.as_mut())
+    fn glyph(&mut self, r: &mut dyn Renderer, fonts: &Fonts, fi: usize, ch: char, size: u32, dark: bool) -> Option<glyph::Glyph> {
+        // The original blends text in linear light: the soft edges make light letters
+        // (on dark) heavier and dark letters (on light) thinner than in sRGB.
+        let linear = self.linear;
+        let weight = |a: f32| if !linear { a } else if dark { 1.0 - (1.0 - a).powf(0.55) } else { a.powf(0.55) };
+        self.glyphs.get(r, &fonts.list[fi].1, (fi, ch, size, dark), |a| (weight(a as f32 / 255.0) * 255.0) as u8)
     }
 }
+
+/// Assemble a Dicing pattern from its atlas cells. The atlases stay in memory up to `room` bytes.
+fn dice(app: &mut App, atlases: &mut HashMap<String, Pixels>, room: usize, entry: &str, pat: &str) -> Option<Pixels> {
+    let d = app.e.dice_file(entry)?;
+    let (cell, pad, p) = (d.cell, d.pad, d.patterns.get(pat)?.clone());
+    let inner = cell - pad * 2;
+    let (w, h) = (p.w, p.h);
+    let atlas_key = format!("{}/{}.png", entry.trim_end_matches(".json"), p.atlas.to_lowercase());
+    if !atlases.contains_key(&atlas_key) {
+        let a = decode_png(&app.e.res.read(&atlas_key)?)?;
+        let used: usize = atlases.values().map(|a| a.2.len()).sum();
+        if used + a.2.len() > room {
+            atlases.clear();
+        }
+        atlases.insert(atlas_key.clone(), a);
+    }
+    let (aw, ah, apx) = &atlases[&atlas_key];
+    let per = aw / cell;
+    let nx = w.div_ceil(inner);
+    let ny = h.div_ceil(inner);
+    let (fw, fh) = (nx * inner, ny * inner);
+    let mut out = vec![0u8; (fw * fh * 4) as usize];
+    for (k, &ci) in p.cells.iter().enumerate() {
+        if ci == p.clear {
+            continue;
+        }
+        let ci = ci as u32;
+        let (cx, cy) = (k as u32 % nx, k as u32 / nx); // cy from the bottom
+        let (ax, ay) = ((ci % per) * cell + pad, (ci / per) * cell + pad); // ay from the bottom
+        for row in 0..inner {
+            // Row `row` from the top of the cell.
+            let sy = ah - ay - inner + row;
+            let dy = fh - (cy + 1) * inner + row;
+            let s = ((sy * aw + ax) * 4) as usize;
+            let d = ((dy * fw + cx * inner) * 4) as usize;
+            let n = (inner * 4) as usize;
+            if s + n <= apx.len() && d + n <= out.len() {
+                out[d..d + n].copy_from_slice(&apx[s..s + n]);
+            }
+        }
+    }
+    // Crop to the pattern size: the image sits at the bottom left.
+    let top = fh - h;
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let s = (((top + y) * fw) * 4) as usize;
+        px.extend_from_slice(&out[s..s + (w * 4) as usize]);
+    }
+    Some((w, h, px))
+}
+
+fn sepia(px: &mut [u8]) {
+    for p in px.chunks_mut(4) {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        p[0] = (0.393 * r + 0.769 * g + 0.189 * b).min(255.0) as u8;
+        p[1] = (0.349 * r + 0.686 * g + 0.168 * b).min(255.0) as u8;
+        p[2] = (0.272 * r + 0.534 * g + 0.131 * b).min(255.0) as u8;
+    }
+}
+
+/// Columns and rows a picture is cut into for a wipe.
+const RULE_GRID: (usize, usize) = (120, 54);
 
 fn is_dark(c: [f32; 4]) -> bool {
     0.3 * c[0] + 0.6 * c[1] + 0.1 * c[2] < 0.35
@@ -636,7 +515,7 @@ fn gsize(g: &Glyph, base: f32) -> f32 {
 }
 
 struct Ctx<'a> {
-    canvas: &'a mut Canvas<Window>,
+    out: &'a mut dyn Renderer,
     gfx: &'a mut Gfx,
     fonts: &'a Fonts,
     /// Canvas units -> window pixels.
@@ -649,7 +528,7 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn r(&self, x: f32, y: f32, w: f32, h: f32) -> Option<SRect> {
+    fn r(&self, x: f32, y: f32, w: f32, h: f32) -> Option<IRect> {
         let x0 = (self.off.0 + x * self.scale).round();
         let y0 = (self.off.1 + y * self.scale).round();
         let x1 = (self.off.0 + (x + w) * self.scale).round();
@@ -657,39 +536,26 @@ impl Ctx<'_> {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
-        Some(SRect::new(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32))
+        Some(IRect::new(x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32))
     }
 
     fn clip(&mut self, c: Option<Rect>) {
-        match c.and_then(|c| self.r(c.x, c.y, c.w, c.h)) {
-            Some(r) => self.canvas.set_clip_rect(r),
-            None => self.canvas.set_clip_rect(None),
-        }
-        if let Some(c) = c {
-            if c.w <= 0.0 || c.h <= 0.0 {
-                self.canvas.set_clip_rect(SRect::new(-10, -10, 1, 1));
-            }
-        }
+        let r = c.map(|c| self.r(c.x, c.y, c.w, c.h).unwrap_or_default());
+        self.out.clip(r);
     }
 
     fn fill(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
         if let Some(r) = self.r(x, y, w, h) {
-            self.canvas.set_blend_mode(BlendMode::Blend);
-            let [red, green, blue, alpha] = flat_blend(c, self.gfx.linear);
-            self.canvas.set_draw_color(Color::RGBA(red, green, blue, alpha));
-            let _ = self.canvas.fill_rect(r);
+            self.out.draw(&Quad::fill(r, flat_blend(c, self.gfx.linear)));
         }
     }
 
-    fn blit(&mut self, app: &mut App, key: &str, src: Option<SRect>, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
+    fn blit(&mut self, app: &mut App, key: &str, src: Option<IRect>, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
         let Some(dst) = self.r(x, y, w, h) else { return };
         // The plain white sprite is a flat colour, alpha included.
         if key.starts_with("ui/white#") {
-            let [r, g, b, a] = flat_blend(tint, self.gfx.linear);
-            if let Some(img) = self.gfx.image(app, key) {
-                img.tex.set_color_mod(r, g, b);
-                img.tex.set_alpha_mod(a);
-                let _ = self.canvas.copy(&img.tex, src, dst);
+            if let Some(img) = self.image(app, key) {
+                self.out.draw(&Quad::new(img.tex, dst).src(src).color(flat_blend(tint, self.gfx.linear)));
             }
             return;
         }
@@ -701,15 +567,22 @@ impl Ctx<'_> {
             None => (key, rgb),
         };
         let alpha = if self.gfx.linear { linear_alpha(tint) } else { tint[3].clamp(0.0, 1.0) };
-        if let Some(img) = self.gfx.image(app, key) {
-            img.tex.set_color_mod(rgb[0], rgb[1], rgb[2]);
-            img.tex.set_alpha_mod((alpha * 255.0) as u8);
-            let _ = if self.flip { self.canvas.copy_ex(&img.tex, src, dst, 0.0, None, true, false) } else { self.canvas.copy(&img.tex, src, dst) };
+        if let Some(img) = self.image(app, key) {
+            let color = [rgb[0], rgb[1], rgb[2], (alpha * 255.0) as u8];
+            self.out.draw(&Quad::new(img.tex, dst).src(src).color(color).flip(self.flip));
         }
     }
 
+    fn image(&mut self, app: &mut App, key: &str) -> Option<Image> {
+        self.gfx.image(self.out, app, key)
+    }
+
+    fn glyph(&mut self, fi: usize, ch: char, size: u32, dark: bool) -> Option<glyph::Glyph> {
+        self.gfx.glyph(self.out, self.fonts, fi, ch, size, dark)
+    }
+
     fn img_size(&mut self, app: &mut App, key: &str) -> Option<(u32, u32)> {
-        self.gfx.image(app, key).map(|i| (i.w, i.h))
+        self.image(app, key).map(|i| (i.w, i.h))
     }
 
     /// A sliced (nine patch) sprite.
@@ -730,7 +603,7 @@ impl Ctx<'_> {
                 if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
                     continue;
                 }
-                let src = SRect::new(sx as i32, sy as i32, sw.max(1.0) as u32, sh.max(1.0) as u32);
+                let src = IRect::new(sx as i32, sy as i32, sw.max(1.0) as i32, sh.max(1.0) as i32);
                 self.blit(app, key, Some(src), dx, dy, dw, dh, tint);
             }
         }
@@ -838,16 +711,17 @@ impl Ctx<'_> {
                 let bold = st.bold || g.style.bold;
                 let scale = self.scale;
                 let (ox, oy) = self.off;
-                if let Some((_, xmin, ymin, w, h, adv)) = self.gfx.glyph(self.fonts, fi, g.ch, px, is_dark(c)) {
-                    if *w > 0 {
-                        let gx = (ox + x * scale).round() as i32 + *xmin;
-                        let gy = (oy + base_y * scale).round() as i32 - *ymin - *h as i32;
+                if let Some(m) = self.glyph(fi, g.ch, px, is_dark(c)) {
+                    let shape = m.tex.is_some();
+                    if shape {
+                        let gx = (ox + x * scale).round() as i32 + m.xmin;
+                        let gy = (oy + base_y * scale).round() as i32 - m.ymin - m.h;
                         placed.push((fi, g.ch, px, gx, gy, c, bold));
                     }
                     // TextMeshPro puts the page cursor at the drawn glyph's right
                     // edge, not after its advance (narrow "」").
-                    let edge = (st.pad > 0.0 && *w > 0).then(|| x + (*xmin + *w as i32) as f32 / scale + st.pad * gs);
-                    x += *adv / scale + st.cspace * size / st.face_scale;
+                    let edge = (st.pad > 0.0 && shape).then(|| x + (m.xmin + m.w) as f32 / scale + st.pad * gs);
+                    x += m.advance / scale + st.cspace * size / st.face_scale;
                     end = Some((edge.unwrap_or(x), base_y));
                 }
             }
@@ -860,14 +734,14 @@ impl Ctx<'_> {
                 let steps = if r > 2.5 { 16 } else { 8 };
                 let rings: &[f32] = if r > 1.5 { &[1.0, 0.5] } else { &[1.0] };
                 for &(fi, ch, px, gx, gy, c, _) in &placed {
-                    if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
-                        tex.set_color_mod((oc[0] * 255.0) as u8, (oc[1] * 255.0) as u8, (oc[2] * 255.0) as u8);
-                        tex.set_alpha_mod((oc[3] * c[3] * alpha * 255.0) as u8);
+                    let Some(m) = self.glyph(fi, ch, px, is_dark(c)) else { continue };
+                    if let Some(tex) = m.tex {
+                        let color = byte([oc[0], oc[1], oc[2], oc[3] * c[3] * alpha]);
                         for &k in rings {
                             for s in 0..steps {
                                 let a = s as f32 * std::f32::consts::TAU / steps as f32;
                                 let (dx, dy) = ((a.cos() * r * k).round() as i32, (a.sin() * r * k).round() as i32);
-                                let _ = self.canvas.copy(tex, None, SRect::new(gx + dx, gy + dy, *w, *h));
+                                self.out.draw(&Quad::new(tex, IRect::new(gx + dx, gy + dy, m.w, m.h)).color(color));
                             }
                         }
                     }
@@ -877,25 +751,30 @@ impl Ctx<'_> {
         if let Some((by, sc)) = st.shadow {
             let (dx, dy) = ((by[0] * self.scale).round() as i32, (by[1] * self.scale).round() as i32);
             for &(fi, ch, px, gx, gy, c, _) in &placed {
-                if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
-                    tex.set_color_mod((sc[0] * 255.0) as u8, (sc[1] * 255.0) as u8, (sc[2] * 255.0) as u8);
-                    tex.set_alpha_mod((sc[3] * c[3] * alpha * 255.0) as u8);
-                    let _ = self.canvas.copy(tex, None, SRect::new(gx + dx, gy + dy, *w, *h));
+                let Some(m) = self.glyph(fi, ch, px, is_dark(c)) else { continue };
+                if let Some(tex) = m.tex {
+                    let color = byte([sc[0], sc[1], sc[2], sc[3] * c[3] * alpha]);
+                    self.out.draw(&Quad::new(tex, IRect::new(gx + dx, gy + dy, m.w, m.h)).color(color));
                 }
             }
         }
         for (fi, ch, px, gx, gy, c, bold) in placed {
-            if let Some((tex, _, _, w, h, _)) = self.gfx.glyph(self.fonts, fi, ch, px, is_dark(c)) {
-                tex.set_color_mod((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
-                tex.set_alpha_mod((c[3] * alpha * 255.0) as u8);
-                let _ = self.canvas.copy(tex, None, SRect::new(gx, gy, *w, *h));
+            let Some(m) = self.glyph(fi, ch, px, is_dark(c)) else { continue };
+            if let Some(tex) = m.tex {
+                let q = Quad::new(tex, IRect::new(gx, gy, m.w, m.h)).color(byte([c[0], c[1], c[2], c[3] * alpha]));
+                self.out.draw(&q);
                 if bold {
-                    let _ = self.canvas.copy(tex, None, SRect::new(gx + 1, gy, *w, *h));
+                    self.out.draw(&Quad { dst: IRect::new(gx + 1, gy, m.w, m.h), ..q });
                 }
             }
         }
         end
     }
+}
+
+/// A colour in bytes.
+fn byte(c: [f32; 4]) -> [u8; 4] {
+    c.map(|v| (v * 255.0) as u8)
 }
 
 /// Unity blends in linear light (the games use Linear colour space). A black
@@ -1026,7 +905,7 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                                     let h = th.min(r.h - y);
                                     while x < r.w {
                                         let w = tw.min(r.w - x);
-                                        let src = SRect::new(0, 0, ((w / tw * iw as f32).ceil() as u32).max(1), ((h / th * ih as f32).ceil() as u32).max(1));
+                                        let src = IRect::new(0, 0, ((w / tw * iw as f32).ceil() as i32).max(1), ((h / th * ih as f32).ceil() as i32).max(1));
                                         cx.blit(app, &key, Some(src), r.x + x, r.y + y, w, h, col);
                                         x += tw;
                                     }
@@ -1036,7 +915,7 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                         } else if ty == 3 && d["m_FillMethod"].as_i64() == Some(0) {
                             let amt = fnum(&d["m_FillAmount"]).clamp(0.0, 1.0);
                             if let Some((iw, ih)) = cx.img_size(app, &key) {
-                                let src = SRect::new(0, 0, ((iw as f32 * amt) as u32).max(1), ih);
+                                let src = IRect::new(0, 0, ((iw as f32 * amt) as i32).max(1), ih as i32);
                                 cx.blit(app, &key, Some(src), r.x, r.y, r.w * amt, r.h, col);
                             }
                         } else if d["m_PreserveAspect"].as_i64() == Some(1) || node.image.is_some() {
@@ -1076,7 +955,7 @@ fn draw_node(cx: &mut Ctx, app: &mut App, n: NodeId) {
                     if let (Some([x, y, w, h]), Some((iw, ih)), true) = (app.e.face_rect, cx.img_size(app, &key), ph > 0.0) {
                         // Part of the picture, measured from its top left, fills the icon.
                         let k = (iw as f32 / pw.max(1.0), ih as f32 / ph.max(1.0));
-                        let src = SRect::new((x * k.0) as i32, (y * k.1) as i32, ((w * k.0) as u32).max(1), ((h * k.1) as u32).max(1));
+                        let src = IRect::new((x * k.0) as i32, (y * k.1) as i32, ((w * k.0) as i32).max(1), ((h * k.1) as i32).max(1));
                         cx.blit(app, &key, Some(src), r.x, r.y, r.w, r.h, [1.0, 1.0, 1.0, alpha]);
                     } else if let Some((iw, ih)) = cx.img_size(app, &key) {
                         let s = (r.w / iw as f32).min(r.h / ih as f32);
@@ -1158,7 +1037,7 @@ fn link_icon(app: &mut App) {
     }
 }
 
-fn canvases(app: &App) -> Vec<(i64, usize, NodeId)> {
+pub(crate) fn canvases(app: &App) -> Vec<(i64, usize, NodeId)> {
     let mut out = Vec::new();
     let mut idx = 0;
     let mut stack: Vec<NodeId> = app.ui.roots.iter().rev().copied().collect();
@@ -1178,7 +1057,7 @@ fn canvases(app: &App) -> Vec<(i64, usize, NodeId)> {
 }
 
 /// Nodes of a canvas, without nested canvases that sort on their own.
-fn canvas_nodes(app: &App, root: NodeId) -> Vec<NodeId> {
+pub(crate) fn canvas_nodes(app: &App, root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     fn walk(app: &App, n: NodeId, root: NodeId, out: &mut Vec<NodeId>) {
         let node = &app.ui.nodes[n];
@@ -1202,7 +1081,7 @@ fn canvas_nodes(app: &App, root: NodeId) -> Vec<NodeId> {
 
 /// Draw what is on the stage camera (`ui` false) or, up to `order`, on the UI camera.
 fn draw_stage(cx: &mut Ctx, app: &mut App, items: &[StageItem]) {
-    cx.canvas.set_clip_rect(None);
+    cx.out.clip(None);
     for it in items {
         draw_item(cx, app, it);
     }
@@ -1226,7 +1105,7 @@ fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
         for k in canvas_nodes(app, n) {
             draw_node(cx, app, k);
         }
-        cx.canvas.set_clip_rect(None);
+        cx.out.clip(None);
         return;
     }
     let (w, h) = app.e.pic_size(&it.key);
@@ -1241,9 +1120,7 @@ fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
     if it.key.starts_with("vid/") {
         let Some(dst) = cx.r(r.x, r.y, r.w, r.h) else { return };
         if let Some(t) = cx.gfx.films.texture(&it.key) {
-            t.set_blend_mode(BlendMode::Blend);
-            t.set_alpha_mod((it.alpha * 255.0) as u8);
-            let _ = cx.canvas.copy_ex(t, None, dst, 0.0, None, it.flip, false);
+            cx.out.draw(&Quad::new(t, dst).alpha((it.alpha * 255.0) as u8).flip(it.flip));
         }
         return;
     }
@@ -1254,18 +1131,15 @@ fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
         Some(v.iter().map(|g| ((u.shown * (1.0 + u.vague) - (1.0 - g)) / u.vague).clamp(0.0, 1.0)).collect::<Vec<f32>>())
     });
     let Some(dst) = cx.r(r.x, r.y, r.w, r.h) else { return };
-    let Some(img) = cx.gfx.image(app, &key) else { return };
+    let Some(img) = cx.image(app, &key) else { return };
     match grid {
         None => {
-            img.tex.set_color_mod(255, 255, 255);
-            img.tex.set_alpha_mod((it.alpha * 255.0) as u8);
-            let _ = cx.canvas.copy_ex(&img.tex, None, dst, 0.0, None, it.flip, false);
+            cx.out.draw(&Quad::new(img.tex, dst).alpha((it.alpha * 255.0) as u8).flip(it.flip));
         }
         Some(grid) => {
-            img.tex.set_color_mod(255, 255, 255);
             let (nx, ny) = (RULE_GRID.0 as i32, RULE_GRID.1 as i32);
             let cut = |len: i32, i: i32, n: i32| (len as i64 * i as i64 / n as i64) as i32;
-            let (iw, ih, dw, dh) = (img.w as i32, img.h as i32, dst.width() as i32, dst.height() as i32);
+            let (iw, ih, dw, dh) = (img.w as i32, img.h as i32, dst.w, dst.h);
             for j in 0..ny {
                 for i in 0..nx {
                     let a = grid[(j * nx + i) as usize] * it.alpha;
@@ -1275,10 +1149,9 @@ fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
                     let k = if it.flip { nx - 1 - i } else { i };
                     let (sx, sy) = (cut(iw, k, nx), cut(ih, j, ny));
                     let (dx, dy) = (cut(dw, i, nx), cut(dh, j, ny));
-                    let src = SRect::new(sx, sy, (cut(iw, k + 1, nx) - sx).max(1) as u32, (cut(ih, j + 1, ny) - sy).max(1) as u32);
-                    let to = SRect::new(dst.x() + dx, dst.y() + dy, (cut(dw, i + 1, nx) - dx).max(1) as u32, (cut(dh, j + 1, ny) - dy).max(1) as u32);
-                    img.tex.set_alpha_mod((a * 255.0) as u8);
-                    let _ = cx.canvas.copy_ex(&img.tex, src, to, 0.0, None, it.flip, false);
+                    let src = IRect::new(sx, sy, (cut(iw, k + 1, nx) - sx).max(1), (cut(ih, j + 1, ny) - sy).max(1));
+                    let to = IRect::new(dst.x + dx, dst.y + dy, (cut(dw, i + 1, nx) - dx).max(1), (cut(dh, j + 1, ny) - dy).max(1));
+                    cx.out.draw(&Quad::new(img.tex, to).src(Some(src)).alpha((a * 255.0) as u8).flip(it.flip));
                 }
             }
         }
@@ -1286,9 +1159,8 @@ fn draw_item(cx: &mut Ctx, app: &mut App, it: &StageItem) {
 }
 
 fn draw(cx: &mut Ctx, app: &mut App) {
-    cx.canvas.set_draw_color(Color::RGB(0, 0, 0));
-    cx.canvas.set_clip_rect(None);
-    cx.canvas.clear();
+    cx.out.set_target(None);
+    cx.out.clear([0, 0, 0, 255]);
     // Both of the original's cameras shake, so the UI moves with the stage.
     let shake = app.e.shake_offset();
     cx.off = (cx.off.0 + shake.0 * cx.scale, cx.off.1 + shake.1 * cx.scale);
@@ -1321,7 +1193,7 @@ fn draw(cx: &mut Ctx, app: &mut App) {
     stage(cx, app);
     over.reverse();
     draw_stage(cx, app, &over);
-    cx.canvas.set_clip_rect(None);
+    cx.out.clip(None);
     let f = app.e.fade_ui;
     if f.alpha > 0.0 && app.in_game() {
         let c = f.color.map(|v| v as f32 / 255.0);
@@ -1398,15 +1270,8 @@ fn play_audio(app: &mut App, mixer: &audio::Shared, cache: &mut HashMap<String, 
 }
 
 fn now_string() -> String {
-    let mut secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
-    // Local time: add the zone's offset from UTC.
-    unsafe {
-        let t = secs as libc::time_t;
-        let mut tm: libc::tm = std::mem::zeroed();
-        if !libc::localtime_r(&t, &mut tm).is_null() {
-            secs += tm.tm_gmtoff as i64;
-        }
-    }
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = utc + vnhost::utc_offset();
     // Civil date from days since 1970.
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -1422,37 +1287,25 @@ fn now_string() -> String {
     format!("{y}/{m:02}/{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-/// Write a slot's thumbnail next to its save, or remove a stale one.
-fn write_thumb(app: &App, dir: &std::path::Path, i: usize) {
-    let path = dir.join(format!("thumb{i}.png"));
-    match app.thumbs.get(&i) {
-        Some((_, png)) => {
-            let _ = std::fs::write(path, png);
-        }
-        None => {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+/// What is being typed: the parameter it is for, and the text so far.
+pub(crate) type Editing = Option<(String, String)>;
+
+struct Utage {
+    app: App,
+    gfx: Gfx,
+    fonts: Fonts,
+    save_dir: PathBuf,
+    sounds: HashMap<String, Arc<Vec<u8>>>,
+    bgm_file: String,
+    last: u64,
+    frames: u64,
+    pressed: bool,
+    editing: Editing,
+    paused: bool,
+    script: Script,
 }
 
-/// Write the auto save (slot 0) and the system data to disk.
-fn auto_save(app: &mut App, dir: &std::path::Path) {
-    app.auto_save();
-    for r in std::mem::take(&mut app.requests) {
-        if let Request::SaveSlot(i) = r {
-            app.set_slot_date(i, &now_string());
-            if let Some(s) = app.slot_json(i) {
-                let _ = std::fs::write(dir.join(format!("slot{i}.json")), s);
-            }
-            write_thumb(&app, dir, i);
-        }
-    }
-    let _ = std::fs::write(dir.join("system.json"), app.system_json());
-}
-
-/// `open` opens the pack once more, for the threads that read videos.
-pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> Result<(), String> {
-    let video = sdl.video()?;
+fn load_fonts(pak: &mut vnpak::Pak) -> Result<Fonts, String> {
     let mut fonts = Fonts { list: Vec::new() };
     let names: Vec<String> = pak.names().filter(|n| n.starts_with("fonts/")).cloned().collect();
     let mut sorted = names.clone();
@@ -1471,552 +1324,280 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> 
     if fonts.list.is_empty() {
         return Err("pack has no fonts".into());
     }
-    let game: serde_json::Value = serde_json::from_slice(&pak.read("game.json").unwrap_or_default()).unwrap_or_default();
-    let title = game["title"].as_str().unwrap_or("Utage").to_string();
-    let id: String = game["project"].as_str().unwrap_or("game").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-    // "VNPort" is the project's old name; kept so existing saves stay where they are.
-    let save_dir = PathBuf::from(sdl2::filesystem::pref_path("VNPort", &id).map_err(|e| e.to_string())?);
-    let mut app = App::new(Box::new(pak))?;
-    if let Ok(s) = std::fs::read_to_string(save_dir.join("system.json")) {
+    Ok(fonts)
+}
+
+fn load_saves(app: &mut App, dir: &Path) {
+    if let Ok(s) = std::fs::read_to_string(dir.join("system.json")) {
         app.load_system_json(&s);
     }
     for i in 0..=200 {
-        if let Ok(s) = std::fs::read_to_string(save_dir.join(format!("slot{i}.json"))) {
+        if let Ok(s) = std::fs::read_to_string(dir.join(format!("slot{i}.json"))) {
             app.load_slot_json(i, &s);
         }
-        if let Ok(t) = std::fs::read(save_dir.join(format!("thumb{i}.png"))) {
+        if let Ok(t) = std::fs::read(dir.join(format!("thumb{i}.png"))) {
             app.load_thumb(i, t);
         }
     }
+}
+
+pub fn run(sdl: &sdl2::Sdl, mut game: Game) -> Result<(), String> {
+    let fonts = load_fonts(&mut game.pak)?;
+    let title = game.info["title"].as_str().unwrap_or("Utage").to_string();
+    let id: String = game.info["project"].as_str().unwrap_or("game").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let save_dir = vnhost::save_dir(&id)?;
+    let mut app = App::new(Box::new(game.pak))?;
+    load_saves(&mut app, &save_dir);
     let (gw, gh) = (app.ui.width, app.ui.height);
 
-    let mixer: audio::Shared = Arc::new(std::sync::Mutex::new(audio::MixerState { master: 1.0, ..Default::default() }));
-    let audio_sub = sdl.audio()?;
-    let spec = sdl2::audio::AudioSpecDesired { freq: Some(44100), channels: Some(2), samples: Some(2048) };
-    let device = audio_sub
-        .open_playback(None, &spec, |got| {
-            mixer.lock().unwrap().out_rate = got.freq as u32;
-            audio::Mixer { state: mixer.clone() }
-        })
-        .ok();
-    if let Some(d) = &device {
-        d.resume();
-    }
-
-    let (mut ww, mut wh) = (1280u32, 720u32);
-    if let Ok(dm) = video.desktop_display_mode(0) {
-        let s = ((dm.w as f32 * 0.85) / gw).min((dm.h as f32 * 0.85) / gh).min(1.0);
-        ww = (gw * s) as u32;
-        wh = (gh * s) as u32;
-    }
     // UT_WINDOW=WxH fixes the window size (for screenshot comparisons).
-    if let Some((w, h)) = std::env::var("UT_WINDOW").ok().and_then(|v| {
+    let fixed = std::env::var("UT_WINDOW").ok().and_then(|v| {
         let (a, b) = v.split_once('x')?;
         Some((a.parse().ok()?, b.parse().ok()?))
-    }) {
-        (ww, wh) = (w, h);
-    }
-    let mut wb = video.window(&title, ww, wh);
-    wb.position_centered().resizable().allow_highdpi();
-    app.desktop = !cfg!(target_os = "android") && std::env::var("UT_MOBILE").is_err();
-    let full = if app.desktop { app.e.sys.fullscreen && std::env::var("UT_WINDOW").is_err() } else { !app.e.sys.show_bars };
-    if full {
-        wb.fullscreen_desktop();
-    }
-    let window = wb.build().map_err(|e| e.to_string())?;
-    let mut canvas = window.into_canvas().accelerated().present_vsync().build().map_err(|e| e.to_string())?;
-    let tc = canvas.texture_creator();
-    let budget = if cfg!(target_os = "android") { 160 << 20 } else { 512 << 20 };
-    let info = canvas.info();
-    let max_tex = match (info.max_texture_width, info.max_texture_height) {
-        (0, _) | (_, 0) => 2048,
-        (a, b) => a.min(b),
-    };
-    let mut gfx = Gfx { tc, imgs: HashMap::new(), bytes: 0, budget, frame: 0, glyphs: HashMap::new(), atlases: HashMap::new(), max_tex, linear: app.linear, films: Films::new(open), rules: HashMap::new() };
-    // The videos keep the HD colours of their sources.
-    unsafe { sdl2::sys::SDL_SetYUVConversionMode(sdl2::sys::SDL_YUV_CONVERSION_MODE::SDL_YUV_CONVERSION_BT709) };
-    let mut sounds: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
-    let mut bgm_file = String::new();
-    let mut events = sdl.event_pump()?;
-    let mut clock = crate::Clock::new(sdl.timer()?);
-    let mut last = clock.now();
-    let mut press: Option<(f32, f32)> = None;
-    let mut editing: Option<(String, String)> = None;
-    let text_util = video.text_input();
-    let mut paused = false;
-    let mut script: Option<std::collections::VecDeque<String>> =
-        std::env::var("UT_SCRIPT").ok().map(|s| s.split(';').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-    let mut sc_wait = 0u32;
-    let mut shot_to: Option<String> = None;
-    let (mut play_left, mut play_started, mut play_stuck, mut play_pc) = (0u64, false, 0u32, usize::MAX);
-    let mut play_seen: std::collections::HashSet<String> = Default::default();
-    let mut play_sheet = String::new();
-    let mut play_rev = false;
+    });
+    let window = fixed.unwrap_or_else(|| {
+        vnhost::desktop_size(sdl).map_or((1280, 720), |(w, h)| {
+            let s = (w * 0.85 / gw).min(h * 0.85 / gh).min(1.0);
+            ((gw * s) as u32, (gh * s) as u32)
+        })
+    });
+    app.desktop = !ANDROID && std::env::var("UT_MOBILE").is_err();
+    let fullscreen = if app.desktop { app.e.sys.fullscreen && fixed.is_none() } else { !app.e.sys.show_bars };
+    let mut h = Host::new(sdl, Setup { title, size: (gw, gh), window, fullscreen })?;
 
-    'main: loop {
-        clock.frame();
-        let (ow, oh) = canvas.output_size()?;
-        let scale = (ow as f32 / gw).min(oh as f32 / gh);
-        let off = ((ow as f32 - gw * scale) / 2.0, (oh as f32 - gh * scale) / 2.0);
-        let to_ui = |x: i32, y: i32| -> (f32, f32) {
-            // Mouse coordinates are in window points; output may be in pixels.
-            ((x as f32 - off.0) / scale, (y as f32 - off.1) / scale)
-        };
-        let (winw, _) = canvas.window().size();
-        let dpi = ow as f32 / winw.max(1) as f32;
-        let evs: Vec<Event> = events.poll_iter().collect();
-        for ev in evs {
-            match ev {
-                Event::Quit { .. } => {
-                    auto_save(&mut app, &save_dir);
-                    break 'main;
+    let budget = if ANDROID { 160 << 20 } else { 512 << 20 };
+    let gfx = Gfx { images: Images::new(budget), glyphs: Glyphs::default(), atlases: HashMap::new(), linear: app.linear, films: Films::new(game.open), rules: HashMap::new() };
+    let mut player = Utage {
+        app,
+        gfx,
+        fonts,
+        save_dir,
+        sounds: HashMap::new(),
+        bgm_file: String::new(),
+        last: h.now(),
+        frames: 0,
+        pressed: false,
+        editing: None,
+        paused: false,
+        script: Script::new(),
+    };
+    vnhost::run(&mut h, &mut player)?;
+    player.save_system();
+    Ok(())
+}
+
+impl Utage {
+    fn save_system(&self) {
+        vnhost::write_file(&self.save_dir.join("system.json"), self.app.system_json().as_bytes());
+    }
+
+    /// Write a slot and its thumbnail; without a thumbnail a stale one goes.
+    fn save_slot(&mut self, i: usize) {
+        self.app.set_slot_date(i, &now_string());
+        if let Some(s) = self.app.slot_json(i) {
+            vnhost::write_file(&self.save_dir.join(format!("slot{i}.json")), s.as_bytes());
+        }
+        let thumb = self.save_dir.join(format!("thumb{i}.png"));
+        match self.app.thumbs.get(&i) {
+            Some((_, png)) => vnhost::write_file(&thumb, png),
+            None => {
+                let _ = std::fs::remove_file(thumb);
+            }
+        }
+    }
+
+    /// Write the auto save (slot 0) and the system data to disk.
+    fn auto_save(&mut self) {
+        self.app.auto_save();
+        for r in std::mem::take(&mut self.app.requests) {
+            if let Request::SaveSlot(i) = r {
+                self.save_slot(i);
+            }
+        }
+        self.save_system();
+    }
+
+    fn end_edit(&mut self, h: &mut Host) {
+        if let Some((param, text)) = self.editing.take() {
+            h.stop_text();
+            self.app.text_entered(&param, &text);
+        }
+    }
+
+    fn input(&mut self, h: &mut Host, ev: Input) {
+        let app = &mut self.app;
+        match ev {
+            Input::Focus(false) => self.paused |= ANDROID,
+            Input::Focus(true) | Input::Foreground => self.paused = false,
+            Input::Background => {
+                self.auto_save();
+                self.paused = true;
+            }
+            Input::Down { button: Button::Left, .. } if self.editing.is_some() => self.end_edit(h),
+            Input::Down { button: Button::Left, x, y } => {
+                self.pressed = true;
+                app.press(x, y);
+            }
+            Input::Move { x, y, left: true } => app.motion(x, y),
+            Input::Move { x, y, .. } if app.desktop => app.hover(x, y),
+            Input::Up { button: Button::Left, x, y } => {
+                if std::mem::take(&mut self.pressed) {
+                    app.click(x, y);
                 }
-                Event::Window { win_event: WindowEvent::FocusLost, .. } if cfg!(target_os = "android") => paused = true,
-                Event::Window { win_event: WindowEvent::FocusGained, .. } => paused = false,
-                Event::AppWillEnterBackground { .. } => {
-                    auto_save(&mut app, &save_dir);
-                    paused = true;
+            }
+            Input::Up { button: Button::Right, .. } => app.back(),
+            Input::Wheel { x, y, dy } => app.wheel(x, y, dy),
+            Input::Text(text) => {
+                if let Some((_, cur)) = self.editing.as_mut().filter(|e| e.1.chars().count() < 12) {
+                    cur.push_str(&text);
                 }
-                Event::AppDidEnterForeground { .. } => paused = false,
-                Event::MouseButtonDown { mouse_btn: MouseButton::Left, x, y, .. } => {
-                    let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
-                    if let Some((p, cur)) = editing.take() {
-                        text_util.stop();
-                        app.text_entered(&p, &cur);
-                        continue;
-                    }
-                    press = Some((ux, uy));
-                    app.press(ux, uy);
+            }
+            Input::Key { key, .. } if self.editing.is_some() => match key {
+                Keycode::Backspace => {
+                    self.editing.as_mut().and_then(|e| e.1.pop());
                 }
-                Event::MouseMotion { x, y, mousestate, .. } if mousestate.left() => {
-                    let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
-                    app.motion(ux, uy);
-                }
-                Event::MouseMotion { x, y, .. } if app.desktop => {
-                    let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
-                    app.hover(ux, uy);
-                }
-                Event::MouseButtonUp { mouse_btn: MouseButton::Left, x, y, .. } => {
-                    let (ux, uy) = to_ui((x as f32 * dpi) as i32, (y as f32 * dpi) as i32);
-                    if press.take().is_some() {
-                        app.click(ux, uy);
-                    }
-                }
-                Event::MouseButtonUp { mouse_btn: MouseButton::Right, .. } => app.back(),
-                Event::MouseWheel { y, .. } => {
-                    let ms = events.mouse_state();
-                    let (ux, uy) = to_ui((ms.x() as f32 * dpi) as i32, (ms.y() as f32 * dpi) as i32);
-                    app.wheel(ux, uy, y as f32);
-                }
-                Event::TextInput { text, .. } => {
-                    if let Some((_, cur)) = editing.as_mut() {
-                        if cur.chars().count() < 12 {
-                            cur.push_str(&text);
-                        }
-                    }
-                }
-                Event::KeyDown { keycode: Some(k), repeat, .. } => {
-                    if let Some((p, cur)) = editing.as_mut() {
-                        match k {
-                            Keycode::Backspace => {
-                                cur.pop();
-                            }
-                            Keycode::Return | Keycode::KpEnter => {
-                                let (p, cur) = (p.clone(), cur.clone());
-                                editing = None;
-                                text_util.stop();
-                                app.text_entered(&p, &cur);
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    match k {
-                        Keycode::Escape | Keycode::AcBack => app.back(),
-                        Keycode::Return | Keycode::Space | Keycode::KpEnter | Keycode::Down if !repeat => {
-                            if app.in_game() {
-                                app.e.tap();
-                            }
-                        }
-                        Keycode::LCtrl | Keycode::RCtrl => app.e.skip = true,
-                        _ => {}
-                    }
-                }
-                Event::KeyUp { keycode: Some(Keycode::LCtrl | Keycode::RCtrl), .. } => app.e.skip = false,
+                Keycode::Return | Keycode::KpEnter => self.end_edit(h),
                 _ => {}
-            }
+            },
+            Input::Key { key: Keycode::Escape | Keycode::AcBack, .. } => app.back(),
+            Input::Key { key: Keycode::Return | Keycode::Space | Keycode::KpEnter | Keycode::Down, repeat: false, .. } if app.in_game() => app.e.tap(),
+            Input::Key { key: Keycode::LCtrl | Keycode::RCtrl, .. } => app.e.skip = true,
+            Input::KeyUp { key: Keycode::LCtrl | Keycode::RCtrl } => app.e.skip = false,
+            _ => {}
         }
-        // Test driver: UT_SCRIPT="wait 90; shot a.png; click 960 540; key back; quit".
-        if let Some(sc) = script.as_mut() {
-            if sc_wait > 0 {
-                sc_wait -= 1;
-            } else if play_left > 0 {
-                // A `play` runs to its end before the next command.
-            } else if let Some(cmd) = sc.pop_front() {
-                let w: Vec<&str> = cmd.split_whitespace().collect();
-                match w.as_slice() {
-                    ["wait", n] => sc_wait = n.parse().unwrap_or(1),
-                    ["click", x, y] => {
-                        let (x, y) = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
-                        app.press(x, y);
-                        app.click(x, y);
-                    }
-                    ["tap"] => app.e.tap(),
-                    // A swipe: press, move in steps, release (a touch drag on Android).
-                    ["drag", x0, y0, x1, y1] => {
-                        let f = |v: &str| v.parse::<f32>().unwrap_or(0.0);
-                        let (x0, y0, x1, y1) = (f(x0), f(y0), f(x1), f(y1));
-                        app.press(x0, y0);
-                        for i in 1..=10 {
-                            let t = i as f32 / 10.0;
-                            app.motion(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-                        }
-                        app.click(x1, y1);
-                    }
-                    ["wheel", x, y, dy] => app.wheel(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0), dy.parse().unwrap_or(0.0)),
-                    ["name", rest @ ..] => {
-                        if let Some((p, _)) = editing.take() {
-                            text_util.stop();
-                            app.text_entered(&p, &rest.join(" "));
-                        }
-                    }
-                    ["back"] => app.back(),
-                    // Unlock every CG and scene (testing only; not saved unless something saves).
-                    // Name the node a click at (x, y) would reach, and its parents.
-                    ["hit", x, y] => {
-                        let (x, y) = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
-                        let mut cur = app.ui.hit(x, y, &App::CLICKABLE);
-                        let mut path = Vec::new();
-                        while let Some(n) = cur {
-                            let nd = &app.ui.nodes[n];
-                            path.push(format!("{}{:?}", nd.name, nd.clip.map(|c| (c.y, c.y + c.h))));
-                            cur = nd.parent;
-                        }
-                        eprintln!("HIT {x},{y}: {}", path.join(" < "));
-                    }
-                    // Each active scroll view: its rect, its content's extent and scroll.
-                    ["scrolls"] => {
-                        for (i, nd) in app.ui.nodes.iter().enumerate() {
-                            let Some(c) = nd.comps.iter().find(|c| c.kind == "ScrollRect") else { continue };
-                            if !nd.active || nd.dead { continue; }
-                            if let Some(ct) = app.ui.ref_node(&c.data["m_Content"]) {
-                                let w = nd.world;
-                                let cw = app.ui.nodes[ct].world;
-                                eprintln!("HIT scroll {i} {} view y={:.0} h={:.0} content y={:.0} h={:.0} ext={:?} scroll={:?}", nd.name, w.y, w.h, cw.y, cw.h, app.ui.content_extent(ct), app.ui.nodes[ct].scroll);
-                            }
-                        }
-                    }
-                    ["rects", prefix] => {
-                        for (i, nd) in app.ui.nodes.iter().enumerate() {
-                            if nd.name.starts_with(prefix) && nd.active && !nd.dead {
-                                let w = nd.world;
-                                eprintln!("HIT rect {i} {} x={:.0} y={:.0} w={:.0} h={:.0}", nd.name, w.x, w.y, w.w, w.h);
-                            }
-                        }
-                    }
-                    ["unlock"] => {
-                        let sc = &app.e.scen;
-                        let cg: Vec<String> = sc.texture_order.iter().filter(|l| sc.textures[*l].kind.eq_ignore_ascii_case("Event")).cloned().collect();
-                        let scenes: Vec<String> = sc.scenes.iter().map(|s| s.label.clone()).collect();
-                        eprintln!("UNLOCK {} cg, {} scenes", cg.len(), scenes.len());
-                        app.e.sys.cg.extend(cg);
-                        app.e.sys.scenes.extend(scenes);
-                    }
-                    ["skip", on] => app.e.skip = *on == "1",
-                    // Play on its own for n frames: skip, default name, choices
-                    // in an order that reaches every branch; stops at the title.
-                    ["play", n, mode @ ..] => {
-                        play_left = n.parse().unwrap_or(0);
-                        play_started = false;
-                        // "rev": prefer the last unseen choice, for the other branches.
-                        play_rev = mode.first() == Some(&"rev");
-                    }
-                    // Start a label and run to its n-th stop (page or choice, counted as `uttrace`
-                    // does), taking the given choices on the way. For screenshot comparisons.
-                    ["goto", label, n, picks @ ..] => {
-                        let mut picks = picks.iter().map(|p| p.parse::<usize>().unwrap_or(0));
-                        app.start_game(label);
-                        let (n, mut seen) = (n.parse().unwrap_or(1), 0usize);
-                        for _ in 0..500_000 {
-                            app.update(0.05);
-                            match app.e.wait {
-                                Wait::Page if app.e.typing => app.e.tap(),
-                                Wait::Page => {
-                                    seen += 1;
-                                    if seen >= n {
-                                        break;
-                                    }
-                                    app.e.tap();
-                                }
-                                Wait::Choice => {
-                                    seen += 1;
-                                    let Some(i) = picks.next().filter(|_| seen < n) else { break };
-                                    app.pick_choice(i);
-                                }
-                                Wait::Idle => break,
-                                _ => {}
-                            }
-                        }
-                        eprintln!("GOTO stopped at {seen}");
-                    }
-                    ["set", name, v] => {
-                        let v = match *v {
-                            "TRUE" => utcore::expr::Val::Bool(true),
-                            v => v.parse().map_or_else(|_| utcore::expr::Val::Str(v.into()), utcore::expr::Val::Num),
-                        };
-                        app.e.set_param(name, v);
-                    }
-                    // Let time pass at once.
-                    ["sim", secs] => {
-                        for _ in 0..(secs.parse::<f32>().unwrap_or(0.0) * 20.0) as u32 {
-                            app.update(0.05);
-                        }
-                    }
-                    // Print what a click at every step of a grid lands on.
-                    ["hits", step] => {
-                        let step = step.parse::<usize>().unwrap_or(40).max(1);
-                        let mut got: HashMap<usize, (usize, usize, usize)> = HashMap::new();
-                        for y in (0..1080).step_by(step) {
-                            for x in (0..1920).step_by(step) {
-                                if let Some(n) = app.ui.hit(x as f32, y as f32, &App::CLICKABLE) {
-                                    got.entry(n).or_insert((x, y, 0)).2 += 1;
-                                }
-                            }
-                        }
-                        for n in 0..app.ui.nodes.len() {
-                            let node = &app.ui.nodes[n];
-                            if node.dead || !app.ui.visible(n) || !node.comps.iter().any(|c| c.enabled && App::CLICKABLE.contains(&c.kind.as_str())) {
-                                continue;
-                            }
-                            let w = node.world;
-                            if w.x + w.w <= 0.0 || w.x >= 1920.0 || w.y + w.h <= 0.0 || w.y >= 1080.0 {
-                                continue;
-                            }
-                            let c = got.get(&n).map_or(0, |g| g.2);
-                            eprintln!("HIT {} {c} {n} [{:.0} {:.0} {:.0} {:.0}] in {}", node.name, w.x, w.y, w.w, w.h, node.parent.map_or("", |p| app.ui.nodes[p].name.as_str()));
-                        }
-                    }
-                    // Click a node by its name, wherever it is.
-                    ["press", name] => {
-                        let n = (0..app.ui.nodes.len()).rev().find(|&n| app.ui.nodes[n].name == *name && !app.ui.nodes[n].dead && app.ui.visible(n));
-                        match n {
-                            Some(n) => app.activate(n),
-                            None => eprintln!("PRESS no {name}"),
-                        }
-                    }
-                    // Tap on to the next page, choice or name entry.
-                    // Go on from a row, by the number `dump` prints.
-                    ["pc", n] => {
-                        app.e.pc = n.parse().unwrap_or(0);
-                        app.e.wait = Wait::None;
-                    }
-                    ["lang", name] => app.set_language(name),
-                    ["next"] => {
-                        app.e.tap();
-                        for _ in 0..4000 {
-                            app.update(0.05);
-                            match app.e.wait {
-                                Wait::Page if app.e.typing => app.e.tap(),
-                                Wait::Page | Wait::Choice | Wait::NameInput | Wait::Idle => break,
-                                _ => {}
-                            }
-                        }
-                    }
-                    ["shot", f] => shot_to = Some(f.to_string()),
-                    ["dump"] => {
-                        eprintln!("unknown={:?} objects={}", app.e.unknown, app.objects.len());
-                        let st = app.e.stage();
-                        let row = app.e.scen.rows.get(app.e.pc).map(|r| format!("{}:{} {} {:?}", r.sheet, r.line, r.cmd, r.args)).unwrap_or_default();
-                        eprintln!(
-                            "skip={} typing={} shown={} gl={} view={} wait={:?} pc={} row={} win={}/{} fade_ui={} fade_stage={} stage={:?} msg={:?}",
-                            app.e.skip, app.e.typing, app.e.shown, app.e.glyphs.len(), app.view, app.e.wait, app.e.pc, row, app.e.window, app.e.window_on, app.e.fade_ui.alpha, app.e.fade_stage.alpha,
-                            st.iter().map(|i| (i.key.clone(), i.alpha)).collect::<Vec<_>>(), app.message_text
-                        );
-                    }
-                    ["canvases"] => {
-                        for (o, _, r) in canvases(&app) {
-                            let ns = canvas_nodes(&app, r);
-                            eprintln!("canvas {} order={o} nodes={}", app.ui.nodes[r].name, ns.len());
-                            for n in ns.iter().take(60) {
-                                let nd = &app.ui.nodes[*n];
-                                eprintln!("   {} {:?} a={} kinds={:?}", nd.name, nd.world, nd.alpha, nd.comps.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>());
-                            }
-                        }
-                    }
-                    ["quit"] => break 'main,
-                    _ => {}
-                }
-            }
-        }
-        let now = clock.now();
-        let dt = ((now - last) as f32 / 1000.0).min(0.1);
-        last = now;
-        if paused {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
-        }
-        // A `play` run fast-forwards: several engine steps per frame.
-        let steps = if play_left > 0 { 16 } else { 1 };
-        for _ in 0..steps {
-        if play_left > 0 {
-            play_left -= 1;
-            if app.in_game() {
-                play_started = true;
-                // Skip everything, read or not (a tap would end the skip).
-                app.e.sys.skip_unread = true;
-                app.e.skip = true;
-                if let Some((p, _)) = editing.take() {
-                    text_util.stop();
-                    app.text_entered(&p, "");
-                }
-                if app.e.wait == Wait::Choice && !app.e.choices.is_empty() {
-                    let cs = &app.e.choices;
-                    let unseen = |c: &&utcore::engine::Choice| !play_seen.contains(&c.label);
-                    // The chapter menu always goes in order; story choices may go in reverse.
-                    let menu = cs.iter().any(|c| c.label.starts_with("*Epi"));
-                    let i = if play_rev && !menu { cs.iter().rposition(|c| unseen(&c)) } else { cs.iter().position(|c| unseen(&c)) }.unwrap_or(cs.len() - 1);
-                    let l = cs[i].label.clone();
-                    eprintln!("PLAY choose {i}/{} {l}", cs.len());
-                    play_seen.insert(l);
-                    app.pick_choice(i);
-                }
-                let sheet = app.e.scen.rows.get(app.e.pc).map(|r| r.sheet.clone()).unwrap_or_default();
-                if sheet != play_sheet {
-                    play_sheet = sheet.clone();
-                    eprintln!("PLAY sheet {play_sheet}");
-                }
-                if app.e.pc == play_pc {
-                    play_stuck += 1;
-                    if play_stuck == 600 {
-                        eprintln!("PLAY stuck at {sheet}:{} wait {:?}", app.e.pc, app.e.wait);
-                    }
-                } else {
-                    play_stuck = 0;
-                    play_pc = app.e.pc;
-                }
-            } else if play_started {
-                eprintln!("PLAY back at title, {} frames left", play_left);
-                play_left = 0;
-            }
-        }
-        app.update(dt);
-        }
-        let (mut want_shot, mut want_thumb) = (false, false);
-        for r in std::mem::take(&mut app.requests) {
-            match r {
-                Request::Quit => {
-                    auto_save(&mut app, &save_dir);
-                    break 'main;
-                }
-                Request::Fullscreen(on) => {
-                    let mode = if on { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off };
-                    let _ = canvas.window_mut().set_fullscreen(mode);
-                    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
-                }
-                Request::SaveSystem => {
-                    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
-                }
-                Request::SaveSlot(i) => {
-                    app.set_slot_date(i, &now_string());
-                    if let Some(s) = app.slot_json(i) {
-                        let _ = std::fs::write(save_dir.join(format!("slot{i}.json")), s);
-                    }
-                    write_thumb(&app, &save_dir, i);
-                    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
-                }
-                Request::TextInput { param, current } => {
-                    text_util.start();
-                    editing = Some((param, current));
-                }
-                Request::Screenshot => want_shot = true,
-                Request::Thumb => want_thumb = true,
-            }
-        }
-        // The name entry box shows what is being typed.
+    }
+
+    /// The name entry box shows what is being typed.
+    fn name_box(&mut self) {
         // Utage's name input uses the legacy uGUI field; it starts empty.
-        if let Some(field) = app.ui.find("InputField (Legacy)").or_else(|| app.ui.find("InputField")) {
-            app.ui.nodes[field].active = editing.is_some();
-            if let Some((_, cur)) = &editing {
-                // A caret that blinks about twice a second.
-                let caret = if (gfx.frame / 30) % 2 == 0 { "|" } else { "" };
-                let shown = format!("{cur}{caret}");
-                if let Some(t) = app.ui.find_in(field, "Text (Legacy)").or_else(|| app.ui.find_in(field, "Text")) {
-                    app.ui.set_text(t, &shown);
-                }
-                if let Some(p) = app.ui.find_in(field, "Placeholder") {
-                    app.ui.nodes[p].active = false;
-                }
+        let app = &mut self.app;
+        let Some(field) = app.ui.find("InputField (Legacy)").or_else(|| app.ui.find("InputField")) else { return };
+        app.ui.nodes[field].active = self.editing.is_some();
+        let Some((_, cur)) = &self.editing else { return };
+        // A caret that blinks about twice a second.
+        let caret = if (self.frames / 30) % 2 == 0 { "|" } else { "" };
+        if let Some(t) = app.ui.find_in(field, "Text (Legacy)").or_else(|| app.ui.find_in(field, "Text")) {
+            app.ui.set_text(t, &format!("{cur}{caret}"));
+        }
+        if let Some(p) = app.ui.find_in(field, "Placeholder") {
+            app.ui.nodes[p].active = false;
+        }
+        app.ui.layout();
+        if !app.desktop {
+            // Keep it clear of the on-screen keyboard.
+            let w = app.ui.nodes[field].world;
+            let up = w.y + w.h / 2.0 - app.ui.height * 0.18;
+            if up > 1.0 {
+                app.ui.nodes[field].rect.apos[1] += up;
                 app.ui.layout();
-                if !app.desktop {
-                    // Keep it clear of the on-screen keyboard.
-                    let w = app.ui.nodes[field].world;
-                    let up = w.y + w.h / 2.0 - app.ui.height * 0.18;
-                    if up > 1.0 {
-                        app.ui.nodes[field].rect.apos[1] += up;
-                        app.ui.layout();
-                    }
-                }
             }
         }
-        play_audio(&mut app, &mixer, &mut sounds, &mut bgm_file);
-        audio::gc(&mixer);
+    }
+
+    fn sound(&mut self, h: &mut Host, dt: f32) {
+        let app = &mut self.app;
+        play_audio(app, &h.mixer, &mut self.sounds, &mut self.bgm_file);
+        audio::gc(&h.mixer);
         let films: Vec<(String, bool)> = if app.in_game() || app.e.running() {
             app.e.stage().into_iter().filter(|i| i.key.starts_with("vid/")).map(|i| (i.key, i.once)).collect()
         } else {
             Vec::new()
         };
-        let Gfx { films: fl, tc, .. } = &mut gfx;
-        fl.update(&films, dt, app.e.sys.bgm * app.e.sys.master * 2.0, app.e.res.as_mut(), tc, &mixer);
-        gfx.frame += 1;
-        link_icon(&mut app);
-        let mut cx = Ctx { canvas: &mut canvas, gfx: &mut gfx, fonts: &fonts, scale, off, age: 0.0, flip: false };
-        draw(&mut cx, &mut app);
+        let volume = app.e.sys.bgm * app.e.sys.master * 2.0;
+        self.gfx.films.update(&films, dt, volume, &mut |n| app.e.res.read(n), h.r.as_mut(), &h.mixer);
+    }
+
+    fn draw(&mut self, h: &mut Host) {
+        self.frames += 1;
+        self.gfx.images.tick();
+        link_icon(&mut self.app);
+        let View { scale, off } = h.view();
+        let (ow, oh) = h.r.size();
+        let mut cx = Ctx { out: h.r.as_mut(), gfx: &mut self.gfx, fonts: &self.fonts, scale, off, age: 0.0, flip: false };
+        draw(&mut cx, &mut self.app);
         // The picture is 16:9; bars cover what the games park beside it.
-        canvas.set_clip_rect(None);
-        canvas.set_draw_color(Color::RGB(0, 0, 0));
-        let (bx, by) = (off.0.round().max(0.0) as u32, off.1.round().max(0.0) as u32);
-        for (x, y, w, h) in [(0, 0, bx, oh), (ow - bx, 0, bx, oh), (0, 0, ow, by), (0, oh - by, ow, by)] {
-            if w > 0 && h > 0 {
-                let _ = canvas.fill_rect(SRect::new(x as i32, y as i32, w, h));
+        h.r.clip(None);
+        let (ow, oh) = (ow as i32, oh as i32);
+        let (bx, by) = (off.0.round().max(0.0) as i32, off.1.round().max(0.0) as i32);
+        for (x, y, w, ht) in [(0, 0, bx, oh), (ow - bx, 0, bx, oh), (0, 0, ow, by), (0, oh - by, ow, by)] {
+            h.r.draw(&Quad::fill(IRect::new(x, y, w, ht), [0, 0, 0, 255]));
+        }
+    }
+}
+
+impl Player for Utage {
+    fn frame(&mut self, h: &mut Host, input: Vec<Input>) -> Result<Flow, String> {
+        for ev in input {
+            if ev == Input::Quit {
+                self.auto_save();
+                return Ok(Flow::Quit);
+            }
+            self.input(h, ev);
+        }
+        if self.script.step(&mut self.app, &mut self.editing, h) == Flow::Quit {
+            return Ok(Flow::Quit);
+        }
+        let now = h.now();
+        let dt = ((now - self.last) as f32 / 1000.0).min(0.1);
+        self.last = now;
+        if self.paused {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            return Ok(Flow::Go);
+        }
+        // A `play` run fast-forwards: several engine steps per frame.
+        for _ in 0..self.script.speed() {
+            self.script.play(&mut self.app, &mut self.editing, h);
+            self.app.update(dt);
+        }
+        let (mut want_shot, mut want_thumb) = (false, false);
+        for r in std::mem::take(&mut self.app.requests) {
+            match r {
+                Request::Quit => {
+                    self.auto_save();
+                    return Ok(Flow::Quit);
+                }
+                Request::Fullscreen(on) => {
+                    h.set_fullscreen(on);
+                    self.save_system();
+                }
+                Request::SaveSystem => self.save_system(),
+                Request::SaveSlot(i) => {
+                    self.save_slot(i);
+                    self.save_system();
+                }
+                Request::TextInput { param, current } => {
+                    h.start_text(None);
+                    self.editing = Some((param, current));
+                }
+                Request::Screenshot => want_shot = true,
+                Request::Thumb => want_thumb = true,
             }
         }
+        self.name_box();
+        self.sound(h, dt);
+        self.draw(h);
         if want_shot {
-            if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
-                let dir = save_dir.join("ScreenShot");
+            if let Some(png) = h.screenshot() {
+                let dir = self.save_dir.join("ScreenShot");
                 let _ = std::fs::create_dir_all(&dir);
-                let path = dir.join(format!("ScreenShot_{}.png", now_string().replace(['/', ':'], "").replace(' ', "_")));
-                if let Some(png) = encode_png(ow, oh, &px) {
-                    let _ = std::fs::write(&path, png);
-                }
+                let name = format!("ScreenShot_{}.png", now_string().replace(['/', ':'], "").replace(' ', "_"));
+                vnhost::write_file(&dir.join(name), &png);
             }
         }
         if want_thumb {
             // A small copy of this frame for the save slot.
-            if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
-                let (mut w, mut h, mut px) = (ow, oh, px);
+            if let Some((mut w, mut ht, mut px)) = h.r.read() {
                 while w > 480 {
-                    (w, h, px) = halve(w, h, &px);
+                    (w, ht, px) = halve(w, ht, &px);
                 }
-                app.thumb = encode_png(w, h, &px);
+                self.app.thumb = encode_png(w, ht, &px);
             }
         }
-        if let Some(f) = shot_to.take() {
-            if let Ok(px) = canvas.read_pixels(None, PixelFormatEnum::ABGR8888) {
-                if let Ok(file) = std::fs::File::create(&f) {
-                    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), ow, oh);
-                    enc.set_color(png::ColorType::Rgba);
-                    if let Ok(mut w) = enc.write_header() {
-                        let _ = w.write_image_data(&px);
-                    }
-                }
-            }
-        }
-        canvas.present();
-        if app.e.wait == Wait::Idle && !app.in_game() && !app.dialog_open() {
+        self.script.shoot(h);
+        h.r.present();
+        if self.app.e.wait == Wait::Idle && !self.app.in_game() && !self.app.dialog_open() {
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
+        Ok(Flow::Go)
     }
-    let _ = std::fs::write(save_dir.join("system.json"), app.system_json());
-    let _ = &mut fonts;
-    Ok(())
 }

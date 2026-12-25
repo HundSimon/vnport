@@ -7,16 +7,17 @@
 
 use crate::audio;
 use crate::mpeg1::{Decoder, Frame, Step};
-use sdl2::pixels::PixelFormatEnum;
-use sdl2::render::{Texture, TextureCreator};
-use sdl2::video::WindowContext;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use utcore::engine::Res;
+use vnpak::Pak;
+use vnrender::{Renderer, Tex};
 
-pub type Opener = Arc<dyn Fn() -> Option<lmcore::Pak> + Send + Sync>;
+/// Opens the pack once more, for the threads that read videos.
+pub type Opener = Arc<dyn Fn() -> Option<Pak> + Send + Sync>;
+/// Reads a file of the pack.
+pub type Read<'a> = dyn FnMut(&str) -> Option<Vec<u8>> + 'a;
 
 struct Shot {
     /// Its number since the start, counting through repeats.
@@ -33,7 +34,7 @@ struct Film {
     fps: f64,
     clock: f64,
     started: bool,
-    tex: Option<(Texture, u32, u32)>,
+    tex: Option<Tex>,
     size: (u32, u32),
     sound: Option<Arc<Vec<u8>>>,
 }
@@ -49,31 +50,31 @@ impl Films {
     }
 
     /// Start, advance and stop videos to match what is on the stage: (key, plays once).
-    pub fn update(&mut self, on_stage: &[(String, bool)], dt: f32, volume: f32, res: &mut dyn Res, tc: &TextureCreator<WindowContext>, mixer: &audio::Shared) {
+    pub fn update(&mut self, on_stage: &[(String, bool)], dt: f32, volume: f32, read: &mut Read, r: &mut dyn Renderer, mixer: &audio::Shared) {
         self.playing.retain(|k, f| {
             let stay = on_stage.iter().any(|(s, _)| s == k);
             if !stay {
                 audio::stop(mixer, k, 0);
-                if let Some((t, _, _)) = f.tex.take() {
-                    unsafe { t.destroy() };
+                if let Some(t) = f.tex.take() {
+                    r.free(t);
                 }
             }
             stay
         });
         for (key, once) in on_stage {
             if !self.playing.contains_key(key) {
-                if let Some(f) = self.start(key, *once, res) {
+                if let Some(f) = self.start(key, *once, read) {
                     self.playing.insert(key.clone(), f);
                 }
             }
         }
         for (key, f) in &mut self.playing {
-            f.step(key, dt, volume, tc, mixer);
+            f.step(key, dt, volume, r, mixer);
         }
     }
 
-    fn start(&self, key: &str, once: bool, res: &mut dyn Res) -> Option<Film> {
-        let info: serde_json::Value = serde_json::from_slice(&res.read(&format!("{key}.json"))?).ok()?;
+    fn start(&self, key: &str, once: bool, read: &mut Read) -> Option<Film> {
+        let info: serde_json::Value = serde_json::from_slice(&read(&format!("{key}.json"))?).ok()?;
         let (tx, rx) = sync_channel::<Shot>(4);
         let due = Arc::new(AtomicU64::new(0));
         let (open, target, name) = (self.open.clone(), due.clone(), format!("{key}.m1v"));
@@ -118,17 +119,17 @@ impl Films {
             started: false,
             tex: None,
             size: (n("coded_width", 1280), n("coded_height", 720)),
-            sound: res.read(&format!("{key}.ogg")).map(Arc::new),
+            sound: read(&format!("{key}.ogg")).map(Arc::new),
         })
     }
 
-    pub fn texture(&mut self, key: &str) -> Option<&mut Texture> {
-        self.playing.get_mut(key)?.tex.as_mut().map(|t| &mut t.0)
+    pub fn texture(&self, key: &str) -> Option<Tex> {
+        self.playing.get(key)?.tex
     }
 }
 
 impl Film {
-    fn step(&mut self, key: &str, dt: f32, volume: f32, tc: &TextureCreator<WindowContext>, mixer: &audio::Shared) {
+    fn step(&mut self, key: &str, dt: f32, volume: f32, r: &mut dyn Renderer, mixer: &audio::Shared) {
         // The clock starts with the first picture.
         if self.started {
             self.clock += dt as f64;
@@ -158,16 +159,13 @@ impl Film {
         }
         audio::set_volume(mixer, key, volume);
         let Some(f) = show else { return };
+        let (w, h) = self.size;
         if self.tex.is_none() {
-            let (w, h) = self.size;
-            let Ok(t) = tc.create_texture_streaming(PixelFormatEnum::IYUV, w, h) else { return };
-            self.tex = Some((t, w, h));
+            self.tex = r.video(w, h);
         }
-        if let Some((t, w, h)) = &mut self.tex {
-            // The planes may be larger than the picture (whole macroblocks).
-            if f.stride >= *w as usize && f.y.len() / f.stride >= *h as usize {
-                let _ = t.update_yuv(None, &f.y, f.stride, &f.u, f.stride / 2, &f.v, f.stride / 2);
-            }
+        // The planes may be larger than the picture (whole macroblocks).
+        if let Some(t) = self.tex.filter(|_| f.stride >= w as usize && f.y.len() / f.stride >= h as usize) {
+            r.update_video(t, &f.y, &f.u, &f.v, f.stride);
         }
     }
 }

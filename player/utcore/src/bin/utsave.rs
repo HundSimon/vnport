@@ -64,7 +64,7 @@ fn main() {
     let every: usize = a[3].parse().unwrap();
     let window: usize = a[4].parse().unwrap();
     let picks: Vec<usize> = a[5..].iter().map(|s| s.parse().unwrap_or(0)).collect();
-    let pak = lmcore::Pak::open_file(&a[1]).expect("open pak");
+    let pak = vnpak::Pak::open_file(&a[1]).expect("open pak");
     let mut e = Engine::new(Box::new(pak)).expect("engine");
     e.start(&a[2]);
     let mut it = picks.clone().into_iter();

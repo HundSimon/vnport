@@ -14,7 +14,7 @@ use utcore::{audit, Engine, Wait};
 fn main() {
     let path = std::env::args().nth(1).expect("usage: utaudit <game.pak> [passes]");
     let passes: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(4);
-    let pak = lmcore::Pak::open_file(&path).expect("open pak");
+    let pak = vnpak::Pak::open_file(&path).expect("open pak");
     let mut e = Engine::new(Box::new(pak)).expect("engine");
     let mut starts: Vec<String> = e.scen.labels.keys().cloned().collect();
     starts.sort();

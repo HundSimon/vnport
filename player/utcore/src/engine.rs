@@ -18,12 +18,12 @@ pub trait Res {
     fn names(&self) -> Vec<String>;
 }
 
-impl Res for lmcore::Pak {
+impl Res for vnpak::Pak {
     fn read(&mut self, name: &str) -> Option<Vec<u8>> {
-        lmcore::Pak::read(self, name)
+        vnpak::Pak::read(self, name)
     }
     fn names(&self) -> Vec<String> {
-        lmcore::Pak::names(self).cloned().collect()
+        vnpak::Pak::names(self).cloned().collect()
     }
 }
 

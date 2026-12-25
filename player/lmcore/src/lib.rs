@@ -8,7 +8,6 @@ pub mod compo;
 pub mod engine;
 pub mod funcs;
 pub mod lcm;
-pub mod pak;
 pub mod props;
 pub mod save;
 pub mod script;
@@ -16,5 +15,5 @@ pub mod text;
 pub mod value;
 
 pub use engine::{AudioCmd, DrawItem, Engine, Host, Input};
-pub use pak::Pak;
 pub use serde_json as json;
+pub use vnpak::Pak;

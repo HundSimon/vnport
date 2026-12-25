@@ -12,7 +12,7 @@ use utcore::{Engine, Wait};
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: utheadless <game.pak>");
-    let mut pak = lmcore::Pak::open_file(&path).expect("open pak");
+    let mut pak = vnpak::Pak::open_file(&path).expect("open pak");
     let ui: serde_json::Value = pak.read("ui.json").and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
     let mut e = Engine::new(Box::new(pak)).expect("engine");
     if let Some(m) = ui["objects"].as_object() {

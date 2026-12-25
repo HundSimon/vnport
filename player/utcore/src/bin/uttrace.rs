@@ -30,7 +30,7 @@ fn main() {
         eprintln!("usage: uttrace <game.pak> <label> [choice index ...]");
         std::process::exit(2);
     }
-    let pak = lmcore::Pak::open_file(&args[1]).expect("open pak");
+    let pak = vnpak::Pak::open_file(&args[1]).expect("open pak");
     let mut e = Engine::new(Box::new(pak)).expect("engine");
     let mut picks = args[3..].iter().map(|s| s.parse::<usize>().unwrap_or(0));
     e.trace_rows = Some(Vec::new());

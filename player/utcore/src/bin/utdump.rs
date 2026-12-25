@@ -7,7 +7,7 @@ fn main() {
         eprintln!("usage: utdump <game.pak> <entry>");
         std::process::exit(2);
     }
-    let mut pak = lmcore::Pak::open_file(&a[1]).expect("open pak");
+    let mut pak = vnpak::Pak::open_file(&a[1]).expect("open pak");
     match pak.read(&a[2]) {
         Some(b) => std::io::stdout().write_all(&b).unwrap(),
         None => {
