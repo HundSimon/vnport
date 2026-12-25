@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["vnpak", "vnrender", "vnhost", "vnunity", "lmcore", "utcore", "uscore", "vnapp"]
+members = ["vnpak", "vnrender", "vnhost", "vnunity", "vnspine", "lmcore", "utcore", "uscore", "vnapp"]
 
 [profile.release]
 opt-level = 3

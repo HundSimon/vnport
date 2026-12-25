@@ -4,7 +4,11 @@
 //! Desktop: `vnplayer [game.pak]`. Android: SDLActivity loads libmain.so
 //! and calls `SDL_main`, which opens `game.pak` from the APK assets.
 
+mod canvas;
 mod lm;
+mod us;
+mod us_actor;
+mod us_script;
 mod ut;
 mod ut_script;
 
@@ -26,7 +30,7 @@ pub(crate) struct Game {
 type Start = fn(&sdl2::Sdl, Game) -> Result<(), String>;
 
 /// The engines by the name game.json gives. Packs that name none are LiveMaker's.
-const ENGINES: [(&str, Start); 2] = [("livemaker", lm::run), ("utage", ut::run)];
+const ENGINES: [(&str, Start); 3] = [("livemaker", lm::run), ("utage", ut::run), ("unistage", us::run)];
 
 pub fn run(path: Option<&str>) -> Result<(), String> {
     let sdl = vnhost::init()?;

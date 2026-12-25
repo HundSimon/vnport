@@ -1060,6 +1060,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vnpak",
+ "vnunity",
 ]
 
 [[package]]
@@ -1091,11 +1092,15 @@ dependencies = [
  "fontdue",
  "lmcore",
  "sdl2",
+ "serde",
  "serde_json",
+ "uscore",
  "utcore",
  "vnhost",
  "vnpak",
  "vnrender",
+ "vnspine",
+ "vnunity",
 ]
 
 [[package]]
@@ -1124,6 +1129,13 @@ dependencies = [
  "raw-window-handle",
  "sdl2",
  "wgpu",
+]
+
+[[package]]
+name = "vnspine"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

@@ -18,6 +18,10 @@ vnrender = { path = "../vnrender" }
 vnhost = { path = "../vnhost" }
 lmcore = { path = "../lmcore" }
 utcore = { path = "../utcore" }
+uscore = { path = "../uscore" }
+vnspine = { path = "../vnspine" }
+vnunity = { path = "../vnunity" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures"] }
 fontdue = "0.9"
