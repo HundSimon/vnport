@@ -82,7 +82,7 @@ pub fn call(e: &mut Engine, t: Option<usize>, f: &str, a: &[Operand]) -> Value {
         "Not" => Value::Bool(!arg(e, t, a, 0).to_bool()),
         "Exists" => {
             let n = arg(e, t, a, 0).to_str();
-            Value::Bool(e.compos.exists(&n) || e.cabinets.contains_key(&key(&n)))
+            Value::Bool(e.compos.exists(&n) || e.cabinets.contains_key(&key(&n)) || e.compos.motion_exists(&n))
         }
         "InPrimary" => {
             let n = arg(e, t, a, 0).to_str();

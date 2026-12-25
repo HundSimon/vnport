@@ -630,7 +630,11 @@ impl Engine {
         }
         if let Some(var) = self.var_mut(t, name) {
             let ty = var.ty;
-            var.array = Some(a.into_iter().map(|x| ty.coerce(x)).collect());
+            let a: Vec<Value> = a.into_iter().map(|x| ty.coerce(x)).collect();
+            // The bare name reads element 0, as `a[0]` of a scalar reads the
+            // scalar: the shake script's "list == \"\"" tests whether it is empty.
+            var.value = a.first().cloned().unwrap_or_else(|| ty.default_value());
+            var.array = Some(a);
         }
     }
 
@@ -1085,7 +1089,11 @@ impl Engine {
             "ObjDel" => {
                 let n = self.eval_cmd(t, c, "Name").to_str();
                 for part in split_names(&n) {
-                    self.compos.delete(&part, &mut self.audio);
+                    if self.compos.exists(&part) {
+                        self.compos.delete(&part, &mut self.audio);
+                    } else {
+                        self.compos.delete_motion(&part);
+                    }
                 }
                 self.dirty = true;
             }

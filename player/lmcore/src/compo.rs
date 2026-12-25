@@ -279,6 +279,21 @@ impl Compos {
     pub fn exists(&self, name: &str) -> bool {
         self.map.contains_key(&key(name))
     }
+    /// A named PropMotion is an object of its own in LiveMaker: Exists sees it
+    /// until it finishes and ObjDel stops it. Here it lives on its target.
+    pub fn motion_exists(&self, name: &str) -> bool {
+        let k = key(name);
+        !k.is_empty() && self.map.values().any(|c| c.motions.iter().any(|m| key(&m.name) == k))
+    }
+    pub fn delete_motion(&mut self, name: &str) {
+        let k = key(name);
+        if k.is_empty() {
+            return;
+        }
+        for c in self.map.values_mut() {
+            c.motions.retain(|m| key(&m.name) != k);
+        }
+    }
     pub fn insert(&mut self, name: &str, kind: CompoKind, now: u64) -> &mut Compo {
         self.seq += 1;
         let k = key(name);
@@ -1106,7 +1121,11 @@ pub fn update(e: &mut Engine, dt: u64) {
         }
     }
     let now = e.now;
-    let names: Vec<String> = e.compos.map.values().map(|c| c.name.clone()).collect();
+    // Creation order, so timers created one after another fire in that order
+    // (the map's own order changes from run to run).
+    let mut names: Vec<(u64, String)> = e.compos.map.values().map(|c| (c.seq, c.name.clone())).collect();
+    names.sort_unstable();
+    let names: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
     let mut fire: Vec<(String, u16, Vec<Value>)> = Vec::new();
     let mut sets: Vec<(String, u16, Value)> = Vec::new();
     for n in &names {
