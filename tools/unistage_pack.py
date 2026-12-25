@@ -31,6 +31,7 @@ icon.png, the exe's icon, which build_android.sh turns into the launcher icon.
 
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -53,8 +54,17 @@ SCENARIOS = "Data/Addressables/Scenarios/"
 SCREENS = ["MainMenu", "Settings", "QuitConfirm", "ReturnMainConfirm", "Object_Common_PlayerNameInput", "Object_Common_Wishlist"]
 
 
+def finite(v):
+    """JSON has no infinity; what Unity stores as such becomes null."""
+    if isinstance(v, dict):
+        return {k: finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [finite(x) for x in v]
+    return None if isinstance(v, float) and not math.isfinite(v) else v
+
+
 def compact(v):
-    return json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode()
+    return json.dumps(finite(v), ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
 
 
 def contents(scene):
