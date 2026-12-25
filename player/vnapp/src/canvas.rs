@@ -52,6 +52,8 @@ impl Faces {
 
 pub struct Canvas {
     pub images: Images,
+    /// The text that is being typed into: it ends in a thin line.
+    pub caret: Option<NodeId>,
     faces: Arc<Faces>,
     glyphs: Glyphs,
 }
@@ -73,7 +75,7 @@ fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 
 impl Canvas {
     pub fn new(faces: Arc<Faces>, budget: usize) -> Canvas {
-        Canvas { images: Images::new(budget), faces, glyphs: Glyphs::default() }
+        Canvas { images: Images::new(budget), caret: None, faces, glyphs: Glyphs::default() }
     }
 
     /// A picture of the pack, on the GPU.
@@ -98,7 +100,7 @@ impl Canvas {
                     // A mask that only cuts is not seen itself.
                     "Image" if node.comps.iter().any(|m| m.kind == "Mask" && m.data["m_ShowMaskGraphic"].as_i64() == Some(0)) => {}
                     "Image" => self.picture(pen, ui, node, c),
-                    "TextMeshProUGUI" => self.text(pen, node, c, &ui.text_of(n).unwrap_or_default(), shown(n)),
+                    "TextMeshProUGUI" => self.text(pen, node, c, &ui.text_of(n).unwrap_or_default(), shown(n), self.caret == Some(n)),
                     _ => {}
                 }
             }
@@ -181,10 +183,10 @@ impl Canvas {
         }
     }
 
-    fn text(&mut self, pen: &mut Pen, node: &Node, c: &Comp, s: &str, shown: Option<usize>) {
+    fn text(&mut self, pen: &mut Pen, node: &Node, c: &Comp, s: &str, shown: Option<usize>, caret: bool) {
         let (d, r) = (&c.data, node.world);
-        let letters: Vec<char> = s.chars().collect();
-        if letters.is_empty() {
+        let (letters, colors) = text::letters(s);
+        if letters.is_empty() && !caret {
             return;
         }
         let size = fnum(&d["m_fontSize"]) * node.gscale;
@@ -202,14 +204,15 @@ impl Canvas {
         let tall = line + gap * (lines.len() - 1) as f32;
         let (ha, va) = (d["m_HorizontalAlignment"].as_i64().unwrap_or(1), d["m_VerticalAlignment"].as_i64().unwrap_or(256));
         let top = r.y + if va & (512 | 4096) != 0 { (r.h - tall) / 2.0 } else if va & 1024 != 0 { r.h - tall } else { 0.0 };
-        let tint = times(times(color(&d["m_fontColor"]), node.tint.unwrap_or([1.0; 4])), [1.0, 1.0, 1.0, node.alpha]).map(byte);
+        let tint = times(times(color(&d["m_fontColor"]), node.tint.unwrap_or([1.0; 4])), [1.0, 1.0, 1.0, node.alpha]);
         let shown = shown.unwrap_or(usize::MAX);
         let (k, off) = (pen.view.scale, pen.view.off);
         let px = (size * k).round().max(4.0) as u32;
         for (i, l) in lines.iter().enumerate() {
             let base = off.1 + (top + up + gap * i as f32) * k;
             let mut x = r.x + if ha & 2 != 0 { (r.w - l.width) / 2.0 } else if ha & 4 != 0 { r.w - l.width } else { 0.0 };
-            for &ch in &letters[l.start..l.end.min(shown).max(l.start)] {
+            for (&ch, own) in letters.iter().zip(&colors).take(l.end.min(shown)).skip(l.start) {
+                let tint = own.map_or(tint, |[r, g, b]| [r, g, b, tint[3]]).map(byte);
                 let f = self.faces.pick(font, ch);
                 let Some(g) = self.glyphs.get(pen.r, &self.faces.list[f].1, (f, ch, px, false), |a| a) else { continue };
                 if let Some(tex) = g.tex {
@@ -217,6 +220,10 @@ impl Canvas {
                     pen.r.draw(&Quad::new(tex, at).color(tint));
                 }
                 x += self.faces.advance(font, ch) * size;
+            }
+            if caret && i + 1 == lines.len() {
+                let at = pen.view.rect(x, top + gap * i as f32, 2.0, line);
+                pen.r.draw(&Quad::fill(IRect { w: at.w.max(1), ..at }, tint.map(byte)));
             }
         }
     }

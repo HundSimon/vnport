@@ -574,6 +574,19 @@ impl Rig {
         self.skins.iter().position(|s| s.name == name)
     }
 
+    /// The pages that a skin's pictures and the default ones are on.
+    pub fn pages_of(&self, skin: &str) -> Vec<usize> {
+        let mut pages: Vec<usize> = self
+            .skins
+            .iter()
+            .filter(|s| s.name == skin || s.name == "default")
+            .flat_map(|s| s.pictures.values().map(|&p| self.pictures[p].page))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        pages
+    }
+
     pub fn find_move(&self, name: &str) -> Option<usize> {
         self.moves.iter().position(|m| m.name == name)
     }

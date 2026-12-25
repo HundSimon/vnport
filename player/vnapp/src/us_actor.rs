@@ -3,6 +3,7 @@
 //! light that falls on them.
 
 use crate::us::{rotation, turn, Mat};
+use crate::us_ahead::read_rig;
 use uscore::stage::{Item, Kind, Lamp, Stage};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
@@ -54,6 +55,12 @@ pub struct Actors {
     time: f32,
 }
 
+/// Where the pack has a page of a character's atlas.
+fn page_file(file: &str, page: &str) -> String {
+    let dir = file.rsplit_once('/').map_or(String::new(), |d| format!("{}/", d.0));
+    format!("spine/{dir}{}", page.to_lowercase())
+}
+
 impl Actors {
     pub fn new(pak: &mut Pak) -> Result<Actors, String> {
         let setups = serde_json::from_slice(&pak.read("spine.json").ok_or("no spine.json")?).map_err(|e| format!("spine.json: {e}"))?;
@@ -64,14 +71,29 @@ impl Actors {
         if let Some(r) = self.rigs.get(file) {
             return r.clone();
         }
-        let mut read = || {
-            let json = pak.read(&format!("spine/{file}.json")).ok_or("it is not in the pack")?;
-            let atlas = pak.read(&format!("spine/{file}.atlas")).ok_or("it has no atlas")?;
-            Rig::read(&json, &String::from_utf8_lossy(&atlas))
+        let r = match (pak.read(&format!("spine/{file}.json")), pak.read(&format!("spine/{file}.atlas"))) {
+            (Some(json), Some(atlas)) => read_rig(&json, &atlas, file),
+            _ => {
+                vnhost::log(&format!("no character {file} in the pack"));
+                None
+            }
         };
-        let r = read().map_err(|e: String| vnhost::log(&format!("no character {file}: {e}"))).ok().map(Arc::new);
         self.rigs.insert(file.to_string(), r.clone());
         r
+    }
+
+    pub fn has_rig(&self, file: &str) -> bool {
+        self.rigs.contains_key(file)
+    }
+
+    pub fn keep_rig(&mut self, file: String, rig: Option<Arc<Rig>>) {
+        self.rigs.insert(file, rig);
+    }
+
+    /// The pictures a character needs in a skin.
+    pub fn pages(&self, file: &str, skin: &str) -> Vec<String> {
+        let Some(Some(rig)) = self.rigs.get(file) else { return Vec::new() };
+        rig.pages_of(skin).into_iter().map(|p| page_file(file, &rig.pages[p])).collect()
     }
 
     /// Bring the characters in line with the stage and let its time pass for them.
@@ -102,7 +124,6 @@ impl Actors {
         let front = turn(&m, [0.0, 0.0, -1.0]);
         let lamps: Vec<Beam> = stage.lights.iter().map(Beam::new).filter(|b| b.color != [0.0; 3]).take(5).collect();
         let alpha = i.alpha.now()[0].clamp(0.0, 1.0);
-        let dir = i.file.rsplit_once('/').map_or(String::new(), |d| format!("{}/", d.0));
         let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
         let mut cloth = Vec::new();
         for p in a.puppet.patches() {
@@ -128,7 +149,7 @@ impl Actors {
                 vnspine::Blend::Multiply => Blend::Multiply,
                 vnspine::Blend::Screen => Blend::Screen,
             };
-            let page = format!("spine/{dir}{}", a.puppet.rig().pages[p.page].to_lowercase());
+            let page = page_file(&i.file, &a.puppet.rig().pages[p.page]);
             cloth.push(Cloth { page, blend, points, triangles: p.triangles });
         }
         (!cloth.is_empty()).then(|| Figure { middle: [0, 1, 2].map(|k| (low[k] + high[k]) / 2.0), cloth })

@@ -3,10 +3,11 @@
 
 use crate::canvas::{Canvas, Faces, Pen};
 use crate::us_actor::{Actors, Figure};
+use crate::us_ahead::{Ahead, Made};
 use crate::us_script::Script;
 use crate::Game;
 use uscore::app::{App, Ask, Event, Key};
-use uscore::play::Res;
+use uscore::play::{Play as Story, Res};
 use uscore::stage::{Fog, Item, Kind, Look, Stage};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +20,8 @@ use vnrender::{to_light, Blend, Effect, IRect, Point, Quad, Renderer, Tex};
 const SIZE: (f32, f32) = (1920.0, 1080.0);
 /// Nothing nearer to the camera than this is seen.
 const NEAR: f32 = 0.3;
+/// How many lines ahead of the reader things are made ready.
+const LINES_AHEAD: usize = 8;
 
 /// A picture's size in pixels, pixels per unit, and the point it stands on.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -155,6 +158,9 @@ struct Scene {
     canvas: Canvas,
     pics: HashMap<String, Pic>,
     actors: Actors,
+    ahead: Ahead,
+    /// What was made ready for the coming lines. Asked for once, even if there is no room for it.
+    readied: HashSet<String>,
     /// The stage, when it has to be worked on before it is shown, and a second one to work with.
     layers: Vec<(Tex, u32, u32)>,
 }
@@ -199,7 +205,7 @@ pub fn run(sdl: &sdl2::Sdl, game: Game) -> Result<(), String> {
     let mut p = Unistage {
         app,
         files,
-        scene: Scene { canvas: Canvas::new(faces, budget), pics, actors, layers: Vec::new() },
+        scene: Scene { canvas: Canvas::new(faces, budget), pics, actors, ahead: Ahead::new(), readied: HashSet::new(), layers: Vec::new() },
         save,
         playing: HashSet::new(),
         sounds: HashMap::new(),
@@ -387,6 +393,32 @@ impl Scene {
         pen.r.mesh(Some(img.tex), &points, &fan, Blend::Alpha);
     }
 
+    /// Prepare what the next lines show, a little in each frame.
+    fn prepare(&mut self, r: &mut dyn Renderer, play: &Story, pak: &mut Pak) {
+        match self.ahead.take() {
+            Some(Made::Picture(name, pixels)) => drop(self.canvas.images.get(r, &name, || pixels)),
+            Some(Made::Rig(file, rig)) => self.actors.keep_rig(file, rig),
+            None => {}
+        }
+        if self.ahead.full() {
+            return;
+        }
+        let mut wanted = HashSet::new();
+        for (kind, file, skin) in play.ahead(LINES_AHEAD) {
+            match kind {
+                Kind::Character if !self.actors.has_rig(&file) => self.ahead.rig(pak, &file),
+                Kind::Character => wanted.extend(self.actors.pages(&file, &skin)),
+                _ => drop(wanted.insert(format!("pic/{file}.png"))),
+            }
+        }
+        self.readied.retain(|p| wanted.contains(p));
+        for p in wanted {
+            if !self.ahead.full() && self.readied.insert(p.clone()) && self.canvas.images.peek(&p).is_none() {
+                self.ahead.picture(pak, &p);
+            }
+        }
+    }
+
     fn figure(&mut self, pen: &mut Pen, eye: &Eye, f: &Figure) {
         for c in &f.cloth {
             let Some(img) = self.canvas.image(pen, &c.page) else { continue };
@@ -492,6 +524,7 @@ impl Scene {
         let mut pen = Pen { r, view, load: &mut load };
         self.pictures(&mut pen, stage);
         let nodes = app.ui.draw_order(&app.ui.roots);
+        self.canvas.caret = app.caret;
         self.canvas.draw(&mut pen, &app.ui, &nodes, &|n| app.shown_on(n));
     }
 
@@ -521,6 +554,7 @@ impl Player for Unistage {
             }
             self.input(h, e);
         }
+        let start = std::time::Instant::now();
         let now = h.now();
         let dt = ((now - self.last) as f32 / 1000.0).min(0.1);
         self.last = now;
@@ -537,8 +571,10 @@ impl Player for Unistage {
         }
         self.sound(h);
         self.scene.actors.update(self.app.play.stage(), &mut self.files.pak);
+        self.scene.prepare(h.r.as_mut(), &self.app.play, &mut self.files.pak);
         self.scene.draw(h, &self.app, &mut self.files.pak);
         self.script.shoot(h);
+        self.script.slowest = self.script.slowest.max(start.elapsed().as_secs_f32() * 1000.0);
         h.r.present();
         Ok(Flow::Go)
     }

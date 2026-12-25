@@ -8,6 +8,7 @@ use crate::story::{Memory, Row, Scenario};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
+use vnunity::text::letters;
 
 /// The first file of a new game.
 pub const START: &str = "Common/Scenario_Common_0_0";
@@ -283,6 +284,33 @@ impl Play {
         }
     }
 
+    /// What the next `lines` lines of the script show: the kind, the file and,
+    /// for a character, the skin. A frontend can get it ready.
+    pub fn ahead(&self, lines: usize) -> Vec<(Kind, String, String)> {
+        let mut out: Vec<(Kind, String, String)> = Vec::new();
+        let Some(t) = self.now.tracks.first() else { return out };
+        let Some(file) = self.files.get(&t.file) else { return out };
+        let mut left = lines;
+        for row in file.rows.iter().skip(t.at) {
+            if row.keyword == "對話" {
+                left = left.saturating_sub(1);
+            }
+            if left == 0 {
+                break;
+            }
+            if row.s(0) != "開關" || !row.b(0, false) {
+                continue;
+            }
+            let Some(kind) = Kind::of(&row.keyword, row.s(1)).filter(|k| *k != Kind::Effect) else { continue };
+            let skin = if kind == Kind::Character { row.s(2) } else { "" };
+            let new = (kind, crate::stage::file_key(kind, row.s(1)), skin.to_string());
+            if !out.contains(&new) {
+                out.push(new);
+            }
+        }
+        out
+    }
+
     pub fn stop(&mut self) {
         self.running = false;
         self.now.tracks.clear();
@@ -367,7 +395,7 @@ impl Play {
         with_name(&self.now.line.text[lang], &self.name)
     }
     fn letters(&self, lang: usize) -> usize {
-        self.text(lang).chars().count()
+        letters(&self.text(lang)).0.len()
     }
 
     fn type_text(&mut self, dt: f32, lang: usize, pace: Pace) {
@@ -709,7 +737,7 @@ impl Play {
             self.now.old = [0; 3];
         } else {
             for (k, t) in texts.iter().enumerate() {
-                self.now.old[k] = with_name(&line.text[k], &self.name).chars().count();
+                self.now.old[k] = letters(&with_name(&line.text[k], &self.name)).0.len();
                 line.text[k].push_str(t);
             }
         }

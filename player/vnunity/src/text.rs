@@ -13,6 +13,38 @@ pub struct Line {
 const OPENING: &str = "([｛〔〈《「『【〘〖〝‘“｟«$—…‥〳〴〵\\［（{£¥\"々〇＄｠￥￦#";
 const CLOSING: &str = ")]｝〕〉》」』】〙〗〟’”｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、%,.:;。！？］）：；＝}¢°\"†‡℃〆％，．";
 
+/// The letters of a text without its tags, and the colour of each that has its own.
+/// Moving letters (`<bounce>`) stand still. What is no known tag stays as it is.
+pub fn letters(s: &str) -> (Vec<char>, Vec<Option<[f32; 3]>>) {
+    let (mut out, mut colors) = (Vec::new(), Vec::new());
+    let mut stack: Vec<[f32; 3]> = Vec::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if let Some((tag, after)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+            let color = tag.strip_prefix("color=#").filter(|h| h.len() >= 6).and_then(|h| u32::from_str_radix(h.get(..6)?, 16).ok());
+            let known = match (tag, color) {
+                (_, Some(v)) => {
+                    stack.push([v >> 16, v >> 8 & 255, v & 255].map(|b| b as f32 / 255.0));
+                    true
+                }
+                ("/color", _) => {
+                    stack.pop();
+                    true
+                }
+                _ => tag == "/bounce" || tag == "bounce" || tag.starts_with("bounce "),
+            };
+            if known {
+                rest = after;
+                continue;
+            }
+        }
+        out.push(c);
+        colors.push(stack.last().copied());
+        rest = &rest[c.len_utf8()..];
+    }
+    (out, colors)
+}
+
 fn east_asian(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF)
 }
@@ -73,6 +105,13 @@ mod tests {
     fn cut(s: &str, width: f32) -> Vec<String> {
         let t: Vec<char> = s.chars().collect();
         lines(&t, |c| if c.is_ascii() { 1.0 } else { 2.0 }, Some(width)).iter().map(|l| t[l.start..l.end].iter().collect()).collect()
+    }
+
+    #[test]
+    fn tags_are_not_letters() {
+        let (l, c) = letters("a<color=#ff0000>b</color><bounce a=0.1>.</bounce> 1<2 <name>");
+        assert_eq!(l.iter().collect::<String>(), "ab. 1<2 <name>");
+        assert_eq!(&c[..3], [None, Some([1.0, 0.0, 0.0]), None]);
     }
 
     #[test]

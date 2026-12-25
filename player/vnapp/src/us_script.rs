@@ -13,6 +13,10 @@ pub struct Script {
     /// Frames to wait before the next command.
     wait: u32,
     shot: Option<String>,
+    /// How long the longest frame took, in ms.
+    pub slowest: f32,
+    /// The lines and the choices that `read` went through.
+    read: (u32, u32),
 }
 
 /// Longest time a command may take, in steps of a twentieth of a second.
@@ -70,6 +74,7 @@ impl Script {
                 for _ in 0..40 {
                     app.update(res, 0.05);
                 }
+                *app.play.stage_mut() = Default::default();
                 app.play.start_at(res, file, id.parse().unwrap_or(0));
             }
             // Go on by this many lines, or to the next choice or screen.
@@ -81,9 +86,35 @@ impl Script {
                     run_on(app, res);
                 }
             }
+            // Go on to the line with these words.
+            ["find", words @ ..] => {
+                let words = words.join(" ");
+                for _ in 0..3000 {
+                    let lang = app.lang();
+                    if app.play.text(lang).contains(&words) {
+                        break;
+                    }
+                    go_on(app, res, 0);
+                }
+            }
             ["choose", i] => {
                 app.play.choose(res, i.parse().unwrap_or(0));
                 run_on(app, res);
+            }
+            // Read on to the end, a line in each frame, and take this choice (or the last) each time.
+            ["read", i] => {
+                let i: usize = i.parse().unwrap_or(0);
+                if app.screen() == Screen::Title {
+                    eprintln!("DUMP read {} lines, {} choices", self.read.0, self.read.1);
+                    return Flow::Go;
+                }
+                if app.play.choices().is_empty() {
+                    self.read.0 += 1;
+                } else {
+                    self.read.1 += 1;
+                }
+                go_on(app, res, i);
+                self.cmds.push_front(cmd);
             }
             // Let time pass at once.
             ["sim", secs] => {
@@ -92,6 +123,8 @@ impl Script {
                 }
             }
             ["shot", f] => self.shot = Some(f.to_string()),
+            // The longest frame since the last time.
+            ["slow", what @ ..] => eprintln!("DUMP longest frame {:.1} ms {}", std::mem::take(&mut self.slowest), what.join(" ")),
             ["dump"] => {
                 let p = &app.play;
                 eprintln!("DUMP {:?} at {} choices {} text {:?}", app.screen(), p.place(), p.choices().len(), p.text(app.lang()));
@@ -114,6 +147,33 @@ impl Script {
             let _ = std::fs::write(to, png);
         }
     }
+}
+
+/// Do what the story waits for: the next line, a name, or choice `i` (or the last).
+fn go_on(app: &mut App, res: &mut dyn Res, i: usize) {
+    match app.screen() {
+        Screen::Name => {
+            app.event(res, Event::Text("Mila".into()));
+            app.event(res, Event::Key(Key::Enter));
+            app.update(res, 1.0);
+        }
+        Screen::Wishlist => {
+            eprintln!("DUMP the end at {}", app.play.place());
+            app.event(res, Event::Key(Key::Back));
+        }
+        _ if !app.play.choices().is_empty() => {
+            let open: Vec<usize> = (0..app.play.choices().len()).filter(|&k| app.play.choices()[k].enabled).collect();
+            let k = open[i.min(open.len() - 1)];
+            eprintln!("DUMP choice {:?} at {}", app.play.choices()[k].text[1], app.play.place());
+            app.play.choose(res, k);
+        }
+        _ => {
+            let lang = app.lang();
+            app.play.finish_typing(lang);
+            app.play.next(lang);
+        }
+    }
+    run_on(app, res);
 }
 
 fn run_on(app: &mut App, res: &mut dyn Res) {

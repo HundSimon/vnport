@@ -202,14 +202,23 @@ pub struct App {
     pointer: Option<(f32, f32)>,
     held: Option<Held>,
     chosen: Option<NodeId>,
+    /// Where `chosen` was last given its first value: the screen, its tab, and how many choices there were.
+    chosen_for: (Screen, usize, usize),
+    /// The same for the last frame, whose places are known.
+    laid_out: (Screen, usize, usize),
+    /// What was chosen on the screens that are behind the present one.
+    chosen_before: Vec<(Screen, NodeId)>,
     skip_held: Option<f32>,
     cover: Cover,
     shade: Moving<1>,
     name: String,
     name_time: f32,
+    /// The text the caret stands behind, while it is lit.
+    pub caret: Option<NodeId>,
     roll_wait: f32,
     hint: Option<usize>,
     hint_alpha: f32,
+    hint_lang: usize,
     time: f32,
     sizes: HashMap<String, (f32, f32)>,
 }
@@ -305,14 +314,19 @@ impl App {
             pointer: None,
             held: None,
             chosen: None,
+            chosen_for: (Screen::Bare, 0, 0),
+            laid_out: (Screen::Bare, 0, 0),
+            chosen_before: Vec::new(),
             skip_held: None,
             cover: Cover::No,
             shade: Moving::new([0.0]),
             name: String::new(),
             name_time: 0.0,
+            caret: None,
             roll_wait: 0.0,
             hint: None,
             hint_alpha: 0.0,
+            hint_lang: usize::MAX,
             time: 0.0,
             sizes: HashMap::new(),
             ui,
@@ -484,6 +498,10 @@ impl App {
                 if let Some(m) = self.ui.ref_node(&mark) {
                     self.ui.set_active(m, j == on);
                 }
+                let [r, g, b] = if j == on { [255.0, 243.0, 211.0] } else { [180.0, 163.0, 129.0] };
+                if let Some(t) = self.ui.nodes[n].children.iter().copied().find(|&t| self.ui.has(t, "TextMeshProUGUI")) {
+                    self.ui.nodes[t].tint = Some([r / 255.0, g / 255.0, b / 255.0, 1.0]);
+                }
             }
         }
         let (w, h) = self.settings.size;
@@ -496,7 +514,6 @@ impl App {
             self.ui.nodes[t.pinned].active = i == self.tab;
             self.ui.nodes[t.page].active = i == self.tab;
         }
-        self.chosen = None;
     }
 
     fn turn_tab(&mut self, by: usize) {
@@ -521,8 +538,12 @@ impl App {
     }
 
     fn font(&self) -> Value {
+        self.font_of(self.lang())
+    }
+
+    fn font_of(&self, lang: usize) -> Value {
         let n = self.ui.nodes.iter().flat_map(|n| &n.comps).find(|c| c.kind == "LocalizationController");
-        n.map_or(Value::Null, |c| c.data["_fonts"][self.lang()].clone())
+        n.map_or(Value::Null, |c| c.data["_fonts"][lang].clone())
     }
 
     /// Put every text and picture in the player's language.
@@ -568,7 +589,7 @@ impl App {
     fn width(&self, res: &mut dyn Res, s: &str, size: f32) -> f32 {
         let font = self.font();
         let font = font["font"].as_str().unwrap_or("").to_string();
-        s.chars().map(|c| res.advance(&font, c) * size).sum()
+        text::letters(s).0.into_iter().map(|c| res.advance(&font, c) * size).sum()
     }
 
     // ---- screens ----
@@ -585,7 +606,6 @@ impl App {
             self.fill_history(res);
         }
         self.stack.push(s);
-        self.chosen = None;
         if s != Screen::Menu {
             self.play.set_skip(false);
         }
@@ -598,7 +618,6 @@ impl App {
 
     pub fn close(&mut self, s: Screen) {
         self.stack.retain(|x| *x != s);
-        self.chosen = None;
         if s == Screen::Settings {
             self.asks.push(Ask::Save);
         }
@@ -674,7 +693,7 @@ impl App {
             let mut tall = 0.0f32;
             for (k, s, w) in [(who, speaker, speaker_w), (what, body, view - speaker_w - gap)] {
                 let size = self.ui.comp(k, "TextMeshProUGUI").map_or(36.0, |c| fnum(&c.data["m_fontSize"]));
-                let letters: Vec<char> = s.chars().collect();
+                let (letters, _) = text::letters(&s);
                 let rows = text::lines(&letters, |c| res.advance(&name, c) * size, Some(w)).len();
                 tall = tall.max(rows as f32 * size * line_height);
                 self.ui.set_text(k, &s);
@@ -733,14 +752,19 @@ impl App {
         match e {
             Event::Move(x, y) => {
                 self.pointer = Some((x, y));
-                self.chosen = None;
+                if self.touch {
+                    self.chosen = None;
+                } else if self.held.is_none() {
+                    // What was pointed at last stays chosen.
+                    self.chosen = self.under(x, y).or(self.chosen);
+                }
                 self.drag(x, y);
                 self.watch_edge(res, x, y);
             }
             Event::Down(x, y) => {
                 self.pointer = Some((x, y));
-                self.chosen = None;
                 let on = self.under(x, y);
+                self.chosen = on.filter(|_| !self.touch);
                 self.held = Some(Held { from: (x, y), last: (x, y), on, moved: false });
                 self.drag(x, y);
             }
@@ -841,7 +865,7 @@ impl App {
                 None if self.screen() == Screen::Name => self.press(res, self.at["ConfirmButton"]),
                 None if self.screen() == Screen::Bare => self.close(Screen::Bare),
                 None if self.story_free() && self.play.choices().is_empty() => self.play.next(lang),
-                None => self.step(1),
+                None => self.step(1, false),
             },
             Key::Skip if self.story_free() && self.skip_held.is_none() => {
                 self.skip_held = Some(0.0);
@@ -858,8 +882,10 @@ impl App {
                     self.show_settings();
                 }
             }
-            Key::Up | Key::Left => self.step(-1),
-            Key::Down | Key::Right => self.step(1),
+            Key::Up => self.step(-1, false),
+            Key::Down => self.step(1, false),
+            Key::Left => self.step(-1, true),
+            Key::Right => self.step(1, true),
             _ => {}
         }
     }
@@ -868,34 +894,84 @@ impl App {
         self.knobs.iter().find(|(_, n)| Some(*n) == self.chosen).map(|(k, _)| *k)
     }
 
-    /// Go to the next thing on the screen that can be pressed, in reading order.
-    fn step(&mut self, by: i32) {
+    /// What on the screen the keys go through, row by row.
+    fn choosable(&self) -> Vec<Vec<NodeId>> {
         let root = match self.screen() {
-            Screen::Story => self.at["ChoicePanel"],
-            Screen::Name | Screen::Wishlist => return,
-            s => match self.panels.iter().find(|p| p.screen == s) {
-                Some(p) => p.node,
-                None => return,
-            },
+            Screen::Story => Some(self.at["ChoicePanel"]),
+            Screen::Name | Screen::Wishlist => None,
+            s => self.panels.iter().find(|p| p.screen == s).map(|p| p.node),
         };
-        if !self.ui.visible(root) {
-            return;
-        }
+        let Some(root) = root.filter(|&r| self.ui.visible(r)) else { return Vec::new() };
+        let place = |n: NodeId| (self.ui.nodes[n].world.x, self.ui.nodes[n].world.y + self.ui.nodes[n].world.h / 2.0);
         let mut list: Vec<NodeId> = self.ui.draw_order(&[root]).into_iter().filter(|&n| self.usable(n) && !self.tabs.iter().any(|t| t.button == n || t.pinned == n)).collect();
-        list.sort_by(|a, b| {
-            let (a, b) = (self.ui.nodes[*a].world, self.ui.nodes[*b].world);
-            (((a.y + a.h / 2.0) / 20.0) as i32).cmp(&(((b.y + b.h / 2.0) / 20.0) as i32)).then(a.x.total_cmp(&b.x))
-        });
-        if list.is_empty() {
+        list.sort_by(|&a, &b| place(a).1.total_cmp(&place(b).1));
+        let mut rows: Vec<Vec<NodeId>> = Vec::new();
+        for n in list {
+            match rows.last_mut().filter(|r| place(n).1 - place(r[0]).1 < 20.0) {
+                Some(r) => r.push(n),
+                None => rows.push(vec![n]),
+            }
+        }
+        for r in &mut rows {
+            r.sort_by(|&a, &b| place(a).0.total_cmp(&place(b).0));
+        }
+        rows
+    }
+
+    /// Of switches that exclude each other, the one that is on; else the button itself.
+    fn of_group(&self, n: NodeId) -> NodeId {
+        self.picks.iter().find(|p| p.1.contains(&n)).and_then(|p| p.1.get(self.picked(p.0)).copied()).unwrap_or(n)
+    }
+
+    /// Without touch, something is chosen on each screen from the start: what
+    /// was chosen there before, "No" where the question is whether to leave, or the first.
+    fn choose_first(&mut self) {
+        let now = (self.screen(), self.tab, self.play.choices().len());
+        if now == self.chosen_for {
             return;
         }
-        let n = list.len() as i32;
-        let now = self.chosen.and_then(|c| list.iter().position(|x| *x == c));
-        let i = match now {
-            Some(i) => (i as i32 + by).rem_euclid(n),
-            None => 0,
-        };
-        self.chosen = Some(list[i as usize]);
+        let old = self.chosen.take();
+        let was = self.chosen_for.0;
+        if old.is_some() && was != now.0 {
+            self.chosen_before.retain(|(s, _)| *s != was);
+            self.chosen_before.extend(old.map(|n| (was, n)));
+        }
+        if self.laid_out != now {
+            // Its places are known after this frame.
+            self.laid_out = now;
+            return;
+        }
+        self.chosen_for = now;
+        self.chosen_before.retain(|(s, _)| *s == now.0 || *s == Screen::Title || self.stack.contains(s));
+        if self.touch {
+            return;
+        }
+        let list: Vec<NodeId> = self.choosable().into_iter().flatten().filter(|&n| n != self.at["CloseSettings"]).collect();
+        let before = self.chosen_before.iter().find(|(s, _)| *s == now.0).map(|x| x.1).filter(|n| list.contains(n));
+        let no = list.iter().copied().find(|&n| self.ui.nodes[n].name == "NoButton");
+        let first = list.first().map(|&n| self.of_group(n));
+        let tab = self.tabs.get(self.tab).filter(|_| now.0 == Screen::Settings).map(|t| t.pinned);
+        // What the mouse went to in the meantime stays.
+        self.chosen = old.filter(|n| list.contains(n)).or(before).or(no).or(first).or(tab);
+    }
+
+    /// Go to the next thing on the screen that can be pressed, in this row or in another one.
+    fn step(&mut self, by: i32, along: bool) {
+        let rows = self.choosable();
+        let Some(first) = rows.first() else { return };
+        let on = self.chosen.and_then(|c| rows.iter().enumerate().find_map(|(i, r)| Some((i, r.iter().position(|x| *x == c)?))));
+        let next = |i: usize, n: usize| (i as i32 + by).rem_euclid(n as i32) as usize;
+        self.chosen = Some(match on {
+            None => self.of_group(first[0]),
+            Some((i, k)) if along => rows[i][next(k, rows[i].len())],
+            Some((i, k)) => {
+                let middle = |n: NodeId| self.ui.nodes[n].world.x + self.ui.nodes[n].world.w / 2.0;
+                let x = middle(rows[i][k]);
+                let r = &rows[next(i, rows.len())];
+                let near = r.iter().copied().min_by(|&a, &b| (middle(a) - x).abs().total_cmp(&(middle(b) - x).abs())).unwrap_or(r[0]);
+                self.of_group(near)
+            }
+        });
     }
 
     /// A button, a switch or a tab was pressed.
@@ -1029,6 +1105,7 @@ impl App {
         self.watch_screens(dt);
         self.step_panels(res, dt);
         self.show_story();
+        self.choose_first();
         self.show_hints(res, dt);
         self.show_buttons();
         self.ui.layout();
@@ -1036,6 +1113,7 @@ impl App {
 
     /// The name entry and the last picture come and go with the story.
     fn watch_screens(&mut self, dt: f32) {
+        self.caret = None;
         for (s, kind, node) in [(Screen::Name, "PlayerNameInputObject", "Name"), (Screen::Wishlist, "WishlistObject", "Wishlist")] {
             let item = self.play.stage().screen(kind).map(|i| (i.alpha.now()[0], i.closing));
             let n = self.at[node];
@@ -1053,6 +1131,8 @@ impl App {
                     self.name.clear();
                     self.name_time = 0.0;
                     self.ui.set_active(self.at["PlayerNamePanel"], true);
+                    // The phone's keyboard takes the lower half of the screen.
+                    self.ui.nodes[self.at["PlayerNamePanel"]].rect.apos[1] = if self.touch { 330.0 } else { 0.0 };
                     let field = self.ui.nodes[self.at["InputField (TMP)"]].world;
                     self.asks.push(Ask::Type(Some(field)));
                 }
@@ -1070,10 +1150,9 @@ impl App {
                     }
                 }
                 let field = self.at["InputField (TMP)"];
-                let caret = if self.time.fract() < 0.5 && !closing { "|" } else { "\u{200a}" };
                 if let Some(t) = self.ui.find_in(field, "Text") {
-                    let s = format!("{}{caret}", self.name);
-                    self.ui.set_text(t, &s);
+                    self.ui.set_text(t, &self.name);
+                    self.caret = (!closing && self.time.fract() < 0.5).then_some(t);
                 }
                 let ready = !self.name.trim().is_empty();
                 self.set(self.at["ConfirmButton"], "Button", "m_Interactable", (ready as i64).into());
@@ -1150,7 +1229,10 @@ impl App {
             return;
         }
         self.offered = count;
-        self.chosen = None;
+        if self.screen() == Screen::Story {
+            self.chosen = None;
+            self.chosen_for.2 = usize::MAX;
+        }
         let home = self.at["OptionContainer"];
         self.ui.clear_children(home);
         self.options.clear();
@@ -1194,8 +1276,9 @@ impl App {
         let secs = if want == self.hint { 0.05 } else { -0.1 };
         self.hint_alpha = (self.hint_alpha + dt / secs).clamp(0.0, 1.0);
         let items = self.at["Items"];
-        if want != self.hint && self.hint_alpha <= 0.0 {
+        if (want != self.hint && self.hint_alpha <= 0.0) || self.hint_lang != self.lang() {
             self.hint = want;
+            self.hint_lang = self.lang();
             let list = want.map_or(Value::Null, |i| rules[i]["Prompts"].clone());
             let slots: Vec<NodeId> = self.ui.nodes[items].children.iter().copied().filter(|&n| self.ui.has(n, "ButtonPromptObject")).collect();
             let mut all = 0.0;
@@ -1209,6 +1292,11 @@ impl App {
                 let s = self.word(p["LabelKey"].as_str().unwrap_or(""));
                 let w = self.width(res, &s, 24.0).ceil() + 1.0;
                 self.ui.set_text(label, &s);
+                if self.lang() == 2 {
+                    // The Japanese font would put these too high; the game shows them with the Chinese one.
+                    let font = self.font_of(0);
+                    self.set(label, "TextMeshProUGUI", "m_fontAsset", font);
+                }
                 self.ui.nodes[label].rect.size = [w, 36.0];
                 let wide = size.0 + 8.0 + w;
                 self.ui.nodes[n].rect.size = [wide, size.1.max(36.0)];
@@ -1234,7 +1322,7 @@ impl App {
                 "m_DisabledSprite"
             } else if held == Some(n) {
                 "m_PressedSprite"
-            } else if (over == Some(n) && held.is_none()) || self.chosen == Some(n) {
+            } else if (over == Some(n) && held.is_none() && self.chosen.is_none()) || self.chosen == Some(n) || (self.ui.nodes[n].name == "InputField (TMP)" && self.stack.last() == Some(&Screen::Name)) {
                 "m_HighlightedSprite"
             } else {
                 ""

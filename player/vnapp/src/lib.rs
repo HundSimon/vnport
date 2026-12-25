@@ -8,6 +8,7 @@ mod canvas;
 mod lm;
 mod us;
 mod us_actor;
+mod us_ahead;
 mod us_script;
 mod ut;
 mod ut_script;
