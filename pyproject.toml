@@ -1,7 +1,7 @@
 [project]
 name = "lmtools"
 version = "0.1.0"
-description = "Unpack LiveMaker and Utage games into packs for the vnport player"
+description = "Unpack LiveMaker, Utage and Unistage games into packs for the vnport player"
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 dependencies = [

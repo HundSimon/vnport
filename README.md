@@ -15,11 +15,18 @@ come from the game itself.
 It also plays visual novels made with Utage, the novel engine for Unity
 (tested with 4.0.x). For those, a second engine (`player/utcore`) reads
 the scenario sheets and the game's uGUI screens exported from its Unity
-asset bundles. Both engines run on the same host code.
+asset bundles.
 
-vnport is not affiliated with the authors of LiveMaker or Utage, and it
-contains none of their code. It contains no game data: you need your own
-copy of a game to build a pack from it.
+The third engine, Unistage (`player/uscore`), is for Unity games whose
+story is a table of commands and whose characters are Spine skeletons. The
+name is vnport's own, and one game has been tested so far.
+`player/vnspine` moves the characters. It was written from Spine's
+published file format and contains no code from the Spine runtimes. All
+three engines run on the same host code.
+
+vnport is not affiliated with the authors of LiveMaker, Utage or Spine, or
+of any game, and it contains none of their code. It contains no game data:
+you need your own copy of a game to build a pack from it.
 
 ## Status
 
@@ -45,6 +52,9 @@ player/vnrender  drawing: wgpu, with SDL's own renderer as the fallback
 player/vnhost    window, input, sound, video, pictures, glyphs, save folder
 player/lmcore    the LiveMaker engine: script VM, components, text, saves
 player/utcore    the Utage engine: scenario commands, uGUI layout, saves
+player/uscore   the Unistage engine: scenario, stage, menus, settings
+player/vnunity   the uGUI layout and text breaking that both Unity engines use
+player/vnspine   reads Spine's JSON skeletons and moves them
 player/vnapp     the player: one frontend per engine (desktop binary
                  vnplayer, Android libmain.so)
 tools/           pack building (Python) and Android build scripts
@@ -57,8 +67,8 @@ LiveMaker engine with no window, for automated play testing.
 
 ### Adding an engine
 
-1. Write the engine as a crate without platform code, like `lmcore` and
-   `utcore`. It can read its files through `vnpak::Pak`.
+1. Write the engine as a crate without platform code, like `lmcore`,
+   `utcore` and `uscore`. It can read its files through `vnpak::Pak`.
 2. Add a module to `vnapp` with a `run` function. It makes a `vnhost::Host`
    and passes it to `vnhost::run` with a type that implements
    `vnhost::Player`. Its `frame` method gets the input of each frame, in the
@@ -87,6 +97,12 @@ archive's files over the game's before packing:
 
 ```sh
 uv run tools/utage_pack.py /path/to/GameFolder out/mygame
+```
+
+For a Unistage game, use `tools/unistage_pack.py` in the same way:
+
+```sh
+uv run tools/unistage_pack.py /path/to/GameFolder out/mygame
 ```
 
 The font is subset to the characters the game uses and stored in the
@@ -184,6 +200,8 @@ Android only installs an update signed with the same key.
 | `LM_TRACE` | log every script command executed |
 | `UT_SCRIPT` | commands for Utage games, e.g. `wait 90; shot a.png; click 960 540; quit` (see `player/vnapp/src/ut_script.rs`) |
 | `UT_WINDOW` | window size for Utage games, e.g. `1280x720` |
+| `US_SCRIPT` | the same for Unistage games, e.g. `wait 200; key enter; line 3; shot a.png; quit`. `read 0` plays to the end and takes the first choice each time (see `player/vnapp/src/us_script.rs`) |
+| `US_TOUCH` | show Unistage menus as on a phone |
 | `VNPORT_STEP` | make every frame this many ms long, so that two runs give the same screenshots |
 
 After a change to the renderer, `cargo run --release -p vnrender --example
