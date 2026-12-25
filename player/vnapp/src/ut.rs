@@ -1538,8 +1538,8 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> 
     let mut sounds: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
     let mut bgm_file = String::new();
     let mut events = sdl.event_pump()?;
-    let timer = sdl.timer()?;
-    let mut last = timer.ticks64();
+    let mut clock = crate::Clock::new(sdl.timer()?);
+    let mut last = clock.now();
     let mut press: Option<(f32, f32)> = None;
     let mut editing: Option<(String, String)> = None;
     let text_util = video.text_input();
@@ -1554,6 +1554,7 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> 
     let mut play_rev = false;
 
     'main: loop {
+        clock.frame();
         let (ow, oh) = canvas.output_size()?;
         let scale = (ow as f32 / gw).min(oh as f32 / gh);
         let off = ((ow as f32 - gw * scale) / 2.0, (oh as f32 - gh * scale) / 2.0);
@@ -1847,7 +1848,7 @@ pub fn run(sdl: &sdl2::Sdl, mut pak: lmcore::Pak, open: crate::film::Opener) -> 
                 }
             }
         }
-        let now = timer.ticks64();
+        let now = clock.now();
         let dt = ((now - last) as f32 / 1000.0).min(0.1);
         last = now;
         if paused {

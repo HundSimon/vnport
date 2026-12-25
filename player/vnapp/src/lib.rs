@@ -112,6 +112,28 @@ pub fn log(msg: &str) {
     eprintln!("{msg}");
 }
 
+/// Milliseconds since the start. VNPORT_STEP=n makes every frame n ms long
+/// however fast it is drawn, so that test runs can be repeated.
+pub(crate) struct Clock {
+    timer: sdl2::TimerSubsystem,
+    step: Option<u64>,
+    at: u64,
+}
+
+impl Clock {
+    pub fn new(timer: sdl2::TimerSubsystem) -> Clock {
+        let step = std::env::var("VNPORT_STEP").ok().and_then(|v| v.parse().ok());
+        Clock { timer, step, at: 0 }
+    }
+    pub fn now(&self) -> u64 {
+        if self.step.is_some() { self.at } else { self.timer.ticks64() }
+    }
+    /// Called once per frame.
+    pub fn frame(&mut self) {
+        self.at += self.step.unwrap_or(0);
+    }
+}
+
 /// Windows virtual-key code for an SDL key (what LiveMaker scripts test).
 fn vk(k: Keycode) -> Option<u32> {
     Some(match k {
@@ -422,8 +444,8 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     let host = HostImpl { pak: pak.clone(), font: font.clone(), mixer: mixer.clone(), save_dir: save_dir.clone() };
     let mut e = Engine::new(Box::new(host))?;
     let mut events = sdl.event_pump()?;
-    let timer = sdl.timer()?;
-    let mut last = timer.ticks64();
+    let mut clock = Clock::new(sdl.timer()?);
+    let mut last = clock.now();
     let mut last_save = last;
     let mut seen_transition: Option<u64> = None;
     let mut text_on = false;
@@ -437,7 +459,7 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     let exit_at = env_ms("LM_EXIT_AT");
     let mut shots: Vec<u64> = std::env::var("LM_SHOT_AT").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
     let shot_dir = std::env::var("LM_SHOT_DIR").unwrap_or_else(|_| ".".into());
-    let start = timer.ticks64();
+    let start = clock.now();
     let mut next_click = autoclick.unwrap_or(0);
     // LM_SCRIPT="ms:click:x:y,ms:type:text,ms:key:vk,ms:jump:page:pc" scripted input.
     let mut script: Vec<(u64, Vec<String>)> = std::env::var("LM_SCRIPT")
@@ -449,7 +471,8 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
     let mut pending_press = false;
 
     'main: loop {
-        let elapsed = timer.ticks64() - start;
+        clock.frame();
+        let elapsed = clock.now() - start;
         if pending_release {
             pending_release = false;
             e.input.l_down = false;
@@ -536,7 +559,7 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
                         MouseButton::Left => {
                             e.input.l_down = true;
                             e.input.l_pressed = true;
-                            touch_start = Some((timer.ticks64(), x, y));
+                            touch_start = Some((clock.now(), x, y));
                         }
                         MouseButton::Right => {
                             e.input.r_down = true;
@@ -552,7 +575,7 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
                         MouseButton::Left => {
                             e.input.l_down = false;
                             // A long press acts as a right click (opens the menu).
-                            let long = touch_start.map(|(t, sx, sy)| timer.ticks64() - t > 600 && (sx - x).abs() < 24 && (sy - y).abs() < 24).unwrap_or(false);
+                            let long = touch_start.map(|(t, sx, sy)| clock.now() - t > 600 && (sx - x).abs() < 24 && (sy - y).abs() < 24).unwrap_or(false);
                             if long && cfg!(target_os = "android") {
                                 e.input.r_pressed = true;
                                 e.input.r_released = true;
@@ -612,7 +635,7 @@ pub fn run(path: Option<&str>) -> Result<(), String> {
             }
         }
 
-        let now = timer.ticks64();
+        let now = clock.now();
         let dt = (now - last).min(100);
         last = now;
         e.skipping = e.input.keys_down.contains(&17);
