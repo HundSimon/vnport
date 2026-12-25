@@ -19,7 +19,7 @@ What goes into the pak (same LMPK layout as tools/pack.py):
   snd/<path>.ogg          an audio bundle, re-encoded to Ogg Vorbis
   vid/<name>.m1v, .ogg    a video the texture sheet names: MPEG-1 picture, Vorbis sound,
   vid/<name>.json         and its size, frame rate and frame count
-  ui.json, ui/*, fonts/*  the UI scene and what it uses (see utage_ui.py); prefab
+  ui.json, ui/*, fonts/*  the UI scene and what it uses (see unity_ui.py); prefab
                           bundles are added to it, "objects" maps their path to a node
 
 Next to the pak it writes icon.png, the exe's icon, which
@@ -38,10 +38,10 @@ from multiprocessing import get_context
 from pathlib import Path
 
 import UnityPy
-from PIL import Image
 
+from exe_icon import write_icon
 from pack import read_pak, write_pak
-from utage_ui import Scene
+from unity_ui import Scene, ogg, png
 
 
 LANGUAGES = ["Japanese", "English", "Spanish", "Swedish", "ChineseTraditional", "ChineseSimplified", "Korean", "Thai", "French", "Vietnamese"]
@@ -76,12 +76,6 @@ def load(src):
         return z.read(src[2])
 
 
-def png(im):
-    buf = io.BytesIO()
-    im.save(buf, "PNG", optimize=False, compress_level=6)
-    return buf.getvalue()
-
-
 def grid(g):
     rows = [[r["rowIndex"], r["isCommentOut"], r["strings"]] for r in g["rows"] if not r["isEmpty"]]
     hdr = next((r[2] for r in rows if r[0] == g["headerRow"]), [])
@@ -102,14 +96,6 @@ def scenario(data):
             for g in d["settingList"]:
                 sheets[g["name"].split(":")[-1]] = grid(g)
     return {"chapters": chapters, "sheets": sheets}
-
-
-def ogg(wav):
-    r = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-c:a", "libvorbis", "-q:a", "3", "-f", "ogg", "pipe:1"],
-        input=wav, capture_output=True, check=True,
-    )
-    return r.stdout
 
 
 def convert(item):
@@ -398,22 +384,6 @@ def color_space(data_dir):
         if o.type.name == "PlayerSettings":
             return o.read_typetree(check_read=False)["m_ActiveColorSpace"] == 1
     return True
-
-
-def write_icon(game_dir, out):
-    """Save the game exe's largest icon as <out>/icon.png."""
-    from PIL import Image
-
-    from exe_icon import largest_icon
-
-    for exe in sorted(game_dir.glob("*.exe")):
-        if exe.name.startswith("UnityCrashHandler"):
-            continue
-        data = largest_icon(exe.read_bytes())
-        if data:
-            Image.open(io.BytesIO(data)).convert("RGBA").save(out / "icon.png")
-            print(f"{out / 'icon.png'}: from {exe.name}")
-            return
 
 
 def main():

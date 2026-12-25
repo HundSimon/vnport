@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Export the UI scene of a Unity game (level0) as data for the player.
 
-Used by utage_pack.py. Needs UnityPy and TypeTreeGeneratorAPI: the main data
+Used by utage_pack.py and unistage_pack.py. Needs UnityPy and TypeTreeGeneratorAPI: the main data
 files of a built game carry no type trees, so the layouts of script
 components are generated from the game's Managed/*.dll.
 
@@ -45,13 +45,13 @@ SKIP = {
 }
 
 
-def _png(im):
+def png(im):
     buf = io.BytesIO()
     im.save(buf, "PNG", compress_level=6)
     return buf.getvalue()
 
 
-def _ogg(wav):
+def ogg(wav):
     return subprocess.run(
         ["ffmpeg", "-v", "error", "-i", "pipe:0", "-c:a", "libvorbis", "-q:a", "3", "-f", "ogg", "pipe:1"],
         input=wav, capture_output=True, check=True,
@@ -59,9 +59,10 @@ def _ogg(wav):
 
 
 class Scene:
-    def __init__(self, data_dir, unity_version):
+    def __init__(self, data_dir, unity_version, backend=None):
+        """`backend` is the type tree generator's; its own choice cannot read every game."""
         data_dir = Path(data_dir)
-        gen = TypeTreeGenerator(unity_version)
+        gen = TypeTreeGenerator(unity_version, *([backend] if backend else []))
         gen.load_local_game(str(data_dir.parent))
         files = [p for p in data_dir.iterdir()
                  if p.is_file() and p.suffix not in (".json", ".info", ".config")]
@@ -93,6 +94,8 @@ class Scene:
         if pid == 0:
             return None
         f = owner.assets_file
+        if not 0 <= fid <= len(f.externals):
+            return None
         name = os.path.basename(f.name) if fid == 0 else os.path.basename(f.externals[fid - 1].path)
         return self.objs.get((name.lower(), pid))
 
@@ -115,7 +118,7 @@ class Scene:
         if t == "Texture2D":
             key = f"{o.peek_name()}#{o.path_id}".lower()
             if f"ui/{key}.png" not in self.entries:
-                self.entries[f"ui/{key}.png"] = _png(o.read().image)
+                self.entries[f"ui/{key}.png"] = png(o.read().image)
             return {"image": key}
         try:
             name = o.peek_name() or ""
@@ -147,7 +150,7 @@ class Scene:
         key = f"{o.peek_name()}#{o.path_id}".lower()
         if key not in self.sprites:
             s = o.read()
-            self.entries[f"ui/{key}.png"] = _png(s.image)
+            self.entries[f"ui/{key}.png"] = png(s.image)
             b = s.m_Border
             self.sprites[key] = {"border": [b.x, b.y, b.z, b.w], "ppu": s.m_PixelsToUnits}
             # Tight sprites keep only their opaque part; record where it sits
@@ -164,7 +167,7 @@ class Scene:
         key = f"{o.peek_name()}#{o.path_id}".lower()
         if f"ui/{key}.ogg" not in self.entries:
             for _, wav in o.read().samples.items():
-                self.entries[f"ui/{key}.ogg"] = _ogg(wav)
+                self.entries[f"ui/{key}.ogg"] = ogg(wav)
                 break
         return key
 
@@ -179,12 +182,20 @@ class Scene:
             return round(v, 4)
         return v
 
+    def script(self, o):
+        """The class name of a script component."""
+        fid, pid = struct.unpack_from("<iq", o.get_raw_data(), 16)
+        s = self.resolve(o, fid, pid)
+        at = getattr(o.serialized_type, "script_type_index", -1)
+        if s is None and 0 <= at < len(o.assets_file.script_types or []):
+            t = o.assets_file.script_types[at]
+            s = self.resolve(o, t.local_serialized_file_index, t.local_identifier_in_file)
+        return self.scripts.get((os.path.basename(s.assets_file.name).lower(), s.path_id), "?") if s else "?"
+
     def component(self, o):
         t = o.type.name
         if t == "MonoBehaviour":
-            fid, pid = struct.unpack_from("<iq", o.get_raw_data(), 16)
-            s = self.resolve(o, fid, pid)
-            name = self.scripts.get((os.path.basename(s.assets_file.name).lower(), s.path_id), "?") if s else "?"
+            name = self.script(o)
             try:
                 d = o.read_typetree()
             except Exception:
@@ -296,11 +307,12 @@ class Scene:
         n = {"name": d["m_Name"], "active": d["m_IsActive"], "rect": rect, "children": children, "comps": comps, "tf": tf}
         return n, parent == 0
 
-    def export(self):
+    def export(self, only=None):
+        """All of the scene, or only the given prefabs' root objects and what belongs to them."""
         nodes, roots, prefabs = {}, [], []
         files = {os.path.basename(o.assets_file.name) for o in self.env.objects}
-        self.queue = [o for o in self.env.objects if o.type.name == "GameObject"
-                      and ("level0" not in files or os.path.basename(o.assets_file.name) == "level0")]
+        self.queue = only or [o for o in self.env.objects if o.type.name == "GameObject"
+                              and ("level0" not in files or os.path.basename(o.assets_file.name) == "level0")]
         self.assets = {}
         self.tmp_fonts = {}
         while self.queue:

@@ -7,6 +7,7 @@ Walks the PE resource tree for RT_ICON entries and writes the biggest
 one. Modern icons store PNG data as is; older ones are bare DIBs, which
 are wrapped in a one-image .ico so an image tool can read them.
 """
+import io
 import struct
 import sys
 
@@ -80,6 +81,20 @@ def largest_icon(pe):
         hdr += struct.pack("<BBBBHHII", w % 256, (abs(h) // 2) % 256, 0, 0, 1, bpp, len(best), 22)
         best = hdr + best
     return best
+
+
+def write_icon(game_dir, out):
+    """Save the game exe's largest icon as <out>/icon.png."""
+    from PIL import Image
+
+    for exe in sorted(game_dir.glob("*.exe")):
+        if exe.name.startswith("UnityCrashHandler"):
+            continue
+        data = largest_icon(exe.read_bytes())
+        if data:
+            Image.open(io.BytesIO(data)).convert("RGBA").save(out / "icon.png")
+            print(f"{out / 'icon.png'}: from {exe.name}")
+            return
 
 
 def main():
