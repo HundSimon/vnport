@@ -7,7 +7,7 @@
 mod gpu;
 mod sdl;
 
-use sdl2::video::Window;
+use sdl2::video::{Window, WindowBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IRect {
@@ -113,19 +113,33 @@ pub type Log = fn(&str);
 #[cfg(target_os = "android")]
 const VULKAN_SINCE: i32 = 29;
 
+#[cfg(target_os = "android")]
+extern "C" {
+    // Missing in the sdl2 crate.
+    fn SDL_GetAndroidSDKVersion() -> i32;
+}
+
 /// Whether Vulkan is worth a try without being asked for.
 fn trust_vulkan() -> bool {
     #[cfg(target_os = "android")]
     // SAFETY: asks for a number.
-    return unsafe { sdl2::sys::SDL_GetAndroidSDKVersion() } >= VULKAN_SINCE;
+    return unsafe { SDL_GetAndroidSDKVersion() } >= VULKAN_SINCE;
     #[cfg(not(target_os = "android"))]
     true
 }
 
-/// The renderer for a window: Vulkan, or else OpenGL ES 3, or else SDL's own.
-/// VNPORT_RENDERER=vulkan, gl or sdl asks for one of them.
-pub fn open(mut window: Window, log: Log) -> Result<Box<dyn Renderer>, String> {
+/// Make the window and what draws on it: Vulkan, or else OpenGL ES 3, or else
+/// SDL's own renderer. VNPORT_RENDERER=vulkan, gl or sdl asks for one of them.
+pub fn open(window: &mut WindowBuilder, log: Log) -> Result<Box<dyn Renderer>, String> {
     use wgpu::Backends;
+    // On Android SDL would put its own OpenGL on every window, and a window
+    // takes only one. Its renderer adds that later, if it comes to that. The
+    // hint must not stay: with it, each pause of the app takes half a second.
+    const OWN_CONTEXT: &str = "SDL_VIDEO_EXTERNAL_CONTEXT";
+    sdl2::hint::set(OWN_CONTEXT, "1");
+    let window = window.build().map_err(|e| e.to_string());
+    sdl2::hint::set(OWN_CONTEXT, "0");
+    let mut window = window?;
     let want = std::env::var("VNPORT_RENDERER").unwrap_or_default();
     for (name, backend) in [("vulkan", Backends::VULKAN), ("gl", Backends::GL)] {
         let asked = want == name;

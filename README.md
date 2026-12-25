@@ -2,9 +2,10 @@
 
 vnport runs games made with LiveMaker (LiveNovel) without the original
 Windows runtime. It has two parts. A set of Python tools unpacks a game
-into a single pack file. A player written in Rust runs that pack through
-SDL2 on the desktop (tested on Linux; Windows and macOS should build but
-are untested) or on Android as a normal APK.
+into a single pack file. A player written in Rust runs that pack on the
+desktop (tested on Linux; Windows and macOS should build but are untested)
+or on Android as a normal APK. SDL2 provides the window, input and sound,
+and wgpu draws, on Vulkan or OpenGL ES 3.
 
 The player is a reimplementation. It executes the game's own compiled
 scripts (the `.lsb` files) and draws its components the way LiveMaker
@@ -14,7 +15,7 @@ come from the game itself.
 It also plays visual novels made with Utage, the novel engine for Unity
 (tested with 4.0.x). For those, a second engine (`player/utcore`) reads
 the scenario sheets and the game's uGUI screens exported from its Unity
-asset bundles, and the same frontend draws them.
+asset bundles. Both engines run on the same host code.
 
 vnport is not affiliated with the authors of LiveMaker or Utage, and it
 contains none of their code. It contains no game data: you need your own
@@ -39,16 +40,31 @@ Bug reports with the game's name and the script involved are welcome.
 ## Layout
 
 ```
-player/lmcore   the engine: script VM, components, text, saves, LCM cinema
-player/utcore   the Utage engine: scenario commands, uGUI layout, saves
-player/vnapp    SDL2 frontend (desktop binary vnplayer, Android libmain.so)
-tools/          pack building (Python) and Android build scripts
-android/        Gradle project around SDL2's Android Java glue
+player/vnpak     reads game.pak
+player/vnrender  drawing: wgpu, with SDL's own renderer as the fallback
+player/vnhost    window, input, sound, video, pictures, glyphs, save folder
+player/lmcore    the LiveMaker engine: script VM, components, text, saves
+player/utcore    the Utage engine: scenario commands, uGUI layout, saves
+player/vnapp     the player: one frontend per engine (desktop binary
+                 vnplayer, Android libmain.so)
+tools/           pack building (Python) and Android build scripts
+android/         Gradle project around SDL2's Android Java glue
 ```
 
-The engine never draws anything itself. Each frame it produces a list of
-what to draw where, and the frontend renders it. `lmheadless` uses the
-same engine with no window, for automated play testing.
+An engine never draws anything itself. Each frame it says what to draw
+where, and its frontend passes that to the renderer. `lmheadless` uses the
+LiveMaker engine with no window, for automated play testing.
+
+### Adding an engine
+
+1. Write the engine as a crate without platform code, like `lmcore` and
+   `utcore`. It can read its files through `vnpak::Pak`.
+2. Add a module to `vnapp` with a `run` function. It makes a `vnhost::Host`
+   and passes it to `vnhost::run` with a type that implements
+   `vnhost::Player`. Its `frame` method gets the input of each frame, in the
+   game's own coordinates, and draws with `h.r`.
+3. Add the engine to `ENGINES` in `player/vnapp/src/lib.rs`, under the name
+   its packs have as `"engine"` in `game.json`.
 
 ## Making a pack
 
@@ -90,11 +106,19 @@ Right click opens the system menu and closes menus, as in the original.
 Saves go to SDL's preference directory, for example
 `~/.local/share/VNPort/<title>/` on Linux.
 
+The player draws with Vulkan if it can, then tries OpenGL ES 3, then SDL's
+own renderer. `VNPORT_RENDERER=vulkan`, `gl` or `sdl` picks one. The log says
+which one is in use.
+
 ## Android
 
 The APK holds the player and one game pack. It runs on Android 5.0
 (API 21) and newer, on 32- and 64-bit ARM. A tap is a left click; a long
 press or the Back button is a right click.
+
+Vulkan is used from Android 10. Older versions start with OpenGL ES 3,
+because their Vulkan drivers are often broken, and devices that only have
+OpenGL ES 2 use SDL's renderer.
 
 ### One-time setup
 
@@ -158,6 +182,13 @@ Android only installs an update signed with the same key.
 | `LM_EXIT_AT` | quit at this time (ms) |
 | `LM_HIT` | log components and hit testing at each screenshot |
 | `LM_TRACE` | log every script command executed |
+| `UT_SCRIPT` | commands for Utage games, e.g. `wait 90; shot a.png; click 960 540; quit` (see `player/vnapp/src/ut_script.rs`) |
+| `UT_WINDOW` | window size for Utage games, e.g. `1280x720` |
+| `VNPORT_STEP` | make every frame this many ms long, so that two runs give the same screenshots |
+
+After a change to the renderer, `cargo run --release -p vnrender --example
+compare` draws one picture with every renderer that works on your machine
+and prints how far each is from SDL's.
 
 `lmheadless` plays a game with no window, clicking through text and menus:
 

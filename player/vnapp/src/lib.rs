@@ -48,9 +48,7 @@ pub extern "C" fn SDL_main(_argc: i32, _argv: *const *const i8) -> i32 {
             log(&format!("vnplayer: {e}"));
             1
         }
-        Err(_) => {
-            log("vnplayer: panic");
-            2
-        }
+        // The reason is in the log already.
+        Err(_) => 2,
     }
 }

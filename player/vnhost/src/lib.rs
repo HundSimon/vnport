@@ -182,6 +182,10 @@ pub trait Player {
 
 /// Starts SDL; the first thing a program does.
 pub fn init() -> Result<sdl2::Sdl, String> {
+    if ANDROID {
+        // Nobody sees what goes to stderr there.
+        std::panic::set_hook(Box::new(|p| log(&format!("vnplayer: {p}"))));
+    }
     sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "1");
     sdl2::hint::set("SDL_TOUCH_MOUSE_EVENTS", "1");
     // The games are landscape; keep Android from rotating to portrait.
@@ -226,7 +230,7 @@ impl Host {
         if s.fullscreen {
             wb.fullscreen_desktop();
         }
-        let r = vnrender::open(wb.build().map_err(|e| e.to_string())?, log)?;
+        let r = vnrender::open(&mut wb, log)?;
         log(&format!("vnplayer: drawing with {}", r.name()));
         video.text_input().stop();
         Ok(Host { r, mixer, events: sdl.event_pump()?, clock: Clock::new(sdl.timer()?), video, size: s.size, fullscreen: s.fullscreen, _sound: sound })

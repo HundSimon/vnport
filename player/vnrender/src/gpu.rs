@@ -114,6 +114,17 @@ fn make_surface(instance: &wgpu::Instance, window: &Window) -> Result<wgpu::Surf
     }
 }
 
+/// Set the surface up for a new size. wgpu stops the program when a surface
+/// that failed here is drawn on.
+fn configure(surface: &wgpu::Surface, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+    let errors = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    match pollster::block_on(errors.pop()) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(()),
+    }
+}
+
 fn quad_indices(quads: usize) -> Vec<u8> {
     (0..quads as u32).flat_map(|q| [0, 1, 2, 2, 1, 3].map(|k| q * 4 + k)).flat_map(u32::to_ne_bytes).collect()
 }
@@ -285,7 +296,7 @@ impl Gpu {
             alpha_mode: if opaque { wgpu::CompositeAlphaMode::Opaque } else { wgpu::CompositeAlphaMode::Auto },
             ..surface.get_default_config(&adapter, w, h).ok_or("the window cannot be drawn on")?
         };
-        surface.configure(&device, &config);
+        configure(&surface, &device, &config)?;
 
         let (picture_layout, video_layout) = (bind_layout(&device, 1), bind_layout(&device, 3));
         let pipelines = pipelines(&device, &picture_layout, &video_layout, format);
@@ -405,7 +416,11 @@ impl Gpu {
             let surface = self.surface.as_ref()?;
             if (self.config.width, self.config.height) != (w, h) {
                 (self.config.width, self.config.height) = (w, h);
-                surface.configure(&self.device, &self.config);
+                if let Err(e) = configure(surface, &self.device, &self.config) {
+                    (self.log)(&format!("no picture for the window: {e}"));
+                    self.surface = None;
+                    return None;
+                }
             }
             match surface.get_current_texture() {
                 CurrentSurfaceTexture::Success(t) => return Some(t),
