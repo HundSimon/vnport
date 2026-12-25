@@ -1,28 +1,22 @@
 # vnport
 
-vnport runs games made with LiveMaker (LiveNovel) without the original
-Windows runtime. It has two parts. A set of Python tools unpacks a game
-into a single pack file. A player written in Rust runs that pack on the
-desktop (tested on Linux; Windows and macOS should build but are untested)
-or on Android as a normal APK. SDL2 provides the window, input and sound,
-and wgpu draws, on Vulkan or OpenGL ES 3.
+vnport plays visual novels without the runtime they shipped with, on the
+desktop and on Android. A set of Python tools turns your copy of a game into
+a single pack file, and a player written in Rust runs that pack. SDL2
+provides the window, input and sound, and wgpu draws, on Vulkan or OpenGL
+ES 3.
 
-The player is a reimplementation. It executes the game's own compiled
-scripts (the `.lsb` files) and draws its components the way LiveMaker
-does, so the game's menus, save screens, CG album and scene replay all
-come from the game itself.
+It has three engines:
 
-It also plays visual novels made with Utage, the novel engine for Unity
-(tested with 4.0.x). For those, a second engine (`player/utcore`) reads
-the scenario sheets and the game's uGUI screens exported from its Unity
-asset bundles.
+| Engine | Games | Pack tool |
+| --- | --- | --- |
+| LiveMaker (`player/lmcore`) | made with LiveMaker, mostly on its LiveNovel template | `tools/pack.py` |
+| Utage (`player/utcore`) | made with Utage 3 or 4 for Unity | `tools/utage_pack.py` |
+| Unistage (`player/uscore`) | Unity games whose story is a table of commands and whose characters are Spine skeletons | `tools/unistage_pack.py` |
 
-The third engine, Unistage (`player/uscore`), is for Unity games whose
-story is a table of commands and whose characters are Spine skeletons. The
-name is vnport's own, and one game has been tested so far.
-`player/vnspine` moves the characters. It was written from Spine's
-published file format and contains no code from the Spine runtimes. All
-three engines run on the same host code.
+All three are reimplementations. They run the game's own scripts and draw
+its own screens, so menus and settings look and work as they do in the
+original. Unistage is vnport's own name for its third engine.
 
 vnport is not affiliated with the authors of LiveMaker, Utage or Spine, or
 of any game, and it contains none of their code. It contains no game data:
@@ -30,11 +24,14 @@ you need your own copy of a game to build a pack from it.
 
 ## Status
 
-It has been tested with three commercial LiveNovel games built on the
-standard LiveNovel template, on desktop and in the Android emulator. They
-play from title to ending, including saving and loading, the system menu,
-options, the CG album and scene replay. Games that rely on features those
-three don't use will probably hit gaps. Known ones:
+The desktop player is tested on Linux. Windows and macOS should build but
+are untested.
+
+LiveMaker has been tested with three commercial games built on the standard
+LiveNovel template, on desktop and in the Android emulator. They play from
+title to ending, including saving and loading, the system menu, options, the
+CG album and scene replay. Games that rely on features those three don't use
+will probably hit gaps. Known ones:
 
 - Only one font: every font name renders with the font in the pack.
 - No MIDI output, and display mode and full screen settings are ignored.
@@ -42,7 +39,21 @@ three don't use will probably hit gaps. Known ones:
   (`タイトルコントロール.lpm`), with 1024x768 as the fallback. Games that
   don't use the LiveNovel title screen may need a different size.
 
-Bug reports with the game's name and the script involved are welcome.
+Utage covers the scenario commands, the uGUI screens (title, settings, save
+and load, backlog, galleries, name entry), stage videos and card decks. A
+game's own C# code is not run, so screens and commands that a developer
+added may be missing.
+
+Unistage is new and has been tested with one game. It plays that game from
+title to ending on desktop, and starts and plays in an Android 5 emulator.
+Known gaps:
+
+- No save slots yet. Settings and the lines you have read are kept, but your
+  place in the story is lost when the player closes.
+- It has not been tried on a real phone, or with a GPU on Android.
+- A Spine file that uses a feature the engine doesn't know is refused.
+
+Bug reports with the script involved are welcome.
 
 ## Layout
 
@@ -52,9 +63,10 @@ player/vnrender  drawing: wgpu, with SDL's own renderer as the fallback
 player/vnhost    window, input, sound, video, pictures, glyphs, save folder
 player/lmcore    the LiveMaker engine: script VM, components, text, saves
 player/utcore    the Utage engine: scenario commands, uGUI layout, saves
-player/uscore   the Unistage engine: scenario, stage, menus, settings
-player/vnunity   the uGUI layout and text breaking that both Unity engines use
-player/vnspine   reads Spine's JSON skeletons and moves them
+player/uscore    the Unistage engine: scenario, stage, menus, settings
+player/vnunity   uGUI layout and line breaking, for both Unity engines
+player/vnspine   reads Spine's JSON skeletons and moves them; written from
+                 the published file format, without Spine's runtime code
 player/vnapp     the player: one frontend per engine (desktop binary
                  vnplayer, Android libmain.so)
 tools/           pack building (Python) and Android build scripts
@@ -78,17 +90,21 @@ LiveMaker engine with no window, for automated play testing.
 
 ## Making a pack
 
+Each engine has its own tool. Pack files contain the game's data: don't
+publish them.
+
 Requirements: [uv](https://docs.astral.sh/uv/) and a CJK font (Noto Sans
 CJK by default). `uv` installs the Python dependencies, including
 [pylivemaker](https://github.com/pmrowla/pylivemaker), on first run.
+
+For a LiveMaker game:
 
 ```sh
 uv run tools/pack.py /path/to/Game.exe out/mygame
 ```
 
 This extracts the game's archive, compiles its scripts to JSON, converts
-its images to PNG, and writes `out/mygame/game.pak`. Pack files contain
-the game's data: don't publish them.
+its images to PNG, and writes `out/mygame/game.pak`.
 
 For a Utage game, point `tools/utage_pack.py` at the game folder (the
 one holding `<Name>_Data`). It reads the Unity data with UnityPy and
@@ -118,13 +134,13 @@ cd player
 cargo run --release --bin vnplayer -- ../out/mygame/game.pak
 ```
 
-Right click opens the system menu and closes menus, as in the original.
-Saves go to SDL's preference directory, for example
+In LiveMaker games, right click opens the system menu and closes menus, as
+in the original. Saves go to SDL's preference directory, for example
 `~/.local/share/VNPort/<title>/` on Linux.
 
 The player draws with Vulkan if it can, then tries OpenGL ES 3, then SDL's
 own renderer. `VNPORT_RENDERER=vulkan`, `gl` or `sdl` picks one. The log says
-which one is in use.
+which one is in use. SDL's renderer leaves out blur and similar effects.
 
 ## Android
 
@@ -167,7 +183,8 @@ tools/build_android.sh out/mygame/game.pak mygame "My Game"
 This writes `dist/mygame.apk` with the package name `io.vnport.mygame`.
 The title is optional and defaults to the project name in the pack.
 `VNPORT_ICON=icon.png` sets a launcher icon, `VNPORT_VERSION` sets the
-version code and `VNPORT_VERSION_NAME` the version shown to users. `VNPORT_ABIS=x86_64` builds an emulator-only APK instead.
+version code and `VNPORT_VERSION_NAME` the version shown to users.
+`VNPORT_ABIS=x86_64` builds an emulator-only APK instead.
 
 ### Signing
 
