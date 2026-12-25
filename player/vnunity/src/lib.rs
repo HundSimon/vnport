@@ -7,6 +7,8 @@
 //! a pivot and an anchored position; layout groups place their children.
 //! Coordinates here are canvas units with y pointing down, origin top left.
 
+pub mod text;
+
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -88,6 +90,8 @@ pub struct Node {
     pub gscale: f32,
     /// Mirrored left to right (a negative scale).
     pub flip: bool,
+    /// Turned half way round, by its own turn or a parent's.
+    pub turned: bool,
     pub dead: bool,
 }
 
@@ -246,6 +250,7 @@ impl Ui {
                 screen_pos: None,
                 gscale: 1.0,
                 flip: false,
+                turned: false,
                 tf: n["tf"].as_str().map(|s| s.to_string()).or_else(|| n["tf"].as_i64().map(|x| x.to_string())),
                 dead: false,
             });
@@ -579,6 +584,7 @@ impl Ui {
         self.nodes[n].clip = clip;
         self.nodes[n].gscale = 1.0;
         self.nodes[n].flip = false;
+        self.nodes[n].turned = false;
         let mut a = alpha;
         if let Some(cg) = self.comp(n, "CanvasGroup") {
             a *= cg.data["m_Alpha"].as_f64().unwrap_or(1.0) as f32;
@@ -658,6 +664,7 @@ impl Ui {
         while let Some(k) = stack.pop() {
             let nd = &mut self.nodes[k];
             nd.world = turn(nd.world, about);
+            nd.turned = !nd.turned;
             if k != n {
                 nd.clip = nd.clip.map(|c| turn(c, about));
             }
@@ -669,6 +676,7 @@ impl Ui {
         self.nodes[n].clip = clip;
         self.nodes[n].gscale = 1.0;
         self.nodes[n].flip = false;
+        self.nodes[n].turned = false;
         let mut a = alpha;
         if let Some(cg) = self.comp(n, "CanvasGroup") {
             a *= cg.data["m_Alpha"].as_f64().unwrap_or(1.0) as f32;

@@ -15,6 +15,15 @@ pub const START: &str = "Common/Scenario_Common_0_0";
 /// What the engine reads from the pack.
 pub trait Res {
     fn read(&mut self, name: &str) -> Option<Vec<u8>>;
+    /// The width of a letter, for a size of 1.
+    fn advance(&mut self, _font: &str, _letter: char) -> f32 {
+        0.5
+    }
+}
+
+/// Put the player's name where the script leaves a place for it.
+pub fn with_name(text: &str, name: &str) -> String {
+    text.replace("<name>", name)
 }
 
 /// The player's settings that change how a story plays.
@@ -104,6 +113,8 @@ struct State {
     sounds: Vec<Sound>,
     memory: Memory,
     line: Line,
+    /// What the last row brought, for the history.
+    piece: Line,
     /// Letters of the line that were there before it was added to.
     old: [usize; 3],
     layout: usize,
@@ -135,6 +146,8 @@ pub struct Play {
     /// Something worth saving changed.
     pub dirty: bool,
     pub running: bool,
+    /// What the player is called.
+    pub name: String,
     /// Rows that could not be followed, for the log.
     pub notes: Vec<String>,
 }
@@ -154,6 +167,7 @@ impl Play {
                 sounds: Vec::new(),
                 memory,
                 line: Line::default(),
+                piece: Line::default(),
                 old: [0; 3],
                 layout: 0,
                 panel: Moving::new([0.0]),
@@ -176,6 +190,7 @@ impl Play {
             seen_before: false,
             dirty: false,
             running: false,
+            name: String::new(),
             notes: Vec::new(),
         })
     }
@@ -308,21 +323,27 @@ impl Play {
 
     // ---- time ----
 
-    /// `dt` is real time; while skipping, the stage runs ten times as fast.
-    pub fn update(&mut self, res: &mut dyn Res, dt: f32, lang: usize, pace: Pace) {
-        let fast = if self.skip && self.running { 10.0 } else { 1.0 };
+    pub fn update_sounds(&mut self, dt: f32) {
         for s in &mut self.now.sounds {
             s.level.step(dt);
             s.fade.step(dt);
         }
         self.now.sounds.retain(|s| !(s.stopping && !s.fade.busy()));
+    }
+
+    /// `dt` is real time; while skipping, the stage runs ten times as fast.
+    /// `free` tells that no menu keeps the text from going on by itself.
+    pub fn update(&mut self, res: &mut dyn Res, dt: f32, lang: usize, pace: Pace, free: bool) {
+        let fast = if self.skip && self.running { 10.0 } else { 1.0 };
         self.now.stage.step(dt * fast);
         self.now.panel.step(dt * fast);
         self.type_text(dt, lang, pace);
         if !self.running {
             return;
         }
-        self.hurry(dt, lang, pace);
+        if free {
+            self.hurry(dt, lang, pace);
+        }
         for i in 0..self.now.tracks.len() {
             if let Wait::Seconds(s) = &mut self.now.tracks[i].wait {
                 *s -= dt * fast;
@@ -341,8 +362,12 @@ impl Play {
         }
     }
 
+    /// The line as it is shown.
+    pub fn text(&self, lang: usize) -> String {
+        with_name(&self.now.line.text[lang], &self.name)
+    }
     fn letters(&self, lang: usize) -> usize {
-        self.now.line.text[lang].chars().count()
+        self.text(lang).chars().count()
     }
 
     fn type_text(&mut self, dt: f32, lang: usize, pace: Pace) {
@@ -358,7 +383,7 @@ impl Play {
         }
     }
 
-    fn finish_typing(&mut self, lang: usize) {
+    pub fn finish_typing(&mut self, lang: usize) {
         self.typing = false;
         self.shown = self.letters(lang) as f32;
     }
@@ -481,7 +506,7 @@ impl Play {
     /// The lines up to now that can still be rolled back to, oldest first.
     pub fn log(&self) -> impl DoubleEndedIterator<Item = &Line> {
         let to = if self.past.is_empty() { 0 } else { self.here + 1 };
-        self.past[self.barrier.min(to)..to].iter().filter(|s| s.choices.is_empty()).map(|s| &s.line)
+        self.past[self.barrier.min(to)..to].iter().filter(|s| s.choices.is_empty()).map(|s| &s.piece)
     }
 
     // ---- rows ----
@@ -677,13 +702,14 @@ impl Play {
             return Wait::No;
         }
         let fresh = row.b(0, true);
+        self.now.piece = Line { speaker: row.s(0).into(), text: texts.clone() };
         let line = &mut self.now.line;
         if fresh {
             line.text = texts;
             self.now.old = [0; 3];
         } else {
             for (k, t) in texts.iter().enumerate() {
-                self.now.old[k] = line.text[k].chars().count();
+                self.now.old[k] = with_name(&line.text[k], &self.name).chars().count();
                 line.text[k].push_str(t);
             }
         }
@@ -880,21 +906,21 @@ mod tests {
             row(8, "區塊", "", "", "", "", "RIGHT"),
             line(9, "right", true),
         ]);
-        p.update(&mut f, 0.0, 1, PACE);
+        p.update(&mut f, 0.0, 1, PACE, true);
         assert!(p.waiting() && p.typing());
         assert_eq!(p.line().text[1], "one");
         p.next(1);
         assert!(p.waiting() && !p.typing(), "the first click finishes the text");
         p.next(1);
-        p.update(&mut f, 0.01, 1, PACE);
+        p.update(&mut f, 0.01, 1, PACE, true);
         assert_eq!(p.line().text[1], "onetwo");
         assert_eq!(p.shown(), 3, "only what was added is typed");
         p.next(1);
         p.next(1);
-        p.update(&mut f, 0.01, 1, PACE);
+        p.update(&mut f, 0.01, 1, PACE, true);
         assert_eq!(p.choices().len(), 2);
         p.choose(&mut f, 1);
-        p.update(&mut f, 0.01, 1, PACE);
+        p.update(&mut f, 0.01, 1, PACE, true);
         assert_eq!(p.line().text[1], "right");
         assert!(p.roll(-1, 1));
         assert_eq!(p.choices().len(), 2);
@@ -902,7 +928,7 @@ mod tests {
         assert_eq!((p.line().text[1].as_str(), p.log().count()), ("one", 1));
         assert!(p.roll(1, 1) && p.roll(1, 1));
         p.choose(&mut f, 0);
-        p.update(&mut f, 0.01, 1, PACE);
+        p.update(&mut f, 0.01, 1, PACE, true);
         assert_eq!(p.line().text[1], "left");
         assert!(!p.roll(1, 1), "the other way is gone");
         assert!(p.notes.is_empty(), "{:?}", p.notes);
@@ -920,15 +946,15 @@ mod tests {
             row(7, "鏡頭", r#""位移""#, "1,2,-9,0", "false", "", ""),
             row(8, "區塊", "", "", "", "", "END"),
         ]);
-        p.update(&mut f, 0.0, 0, PACE);
+        p.update(&mut f, 0.0, 0, PACE, true);
         assert!(!p.waiting());
-        p.update(&mut f, 0.6, 0, PACE);
+        p.update(&mut f, 0.6, 0, PACE, true);
         assert_eq!(p.stage().camera.pos.now(), [1.0, 2.0, -9.0]);
         assert!(!p.waiting(), "the background is still coming in");
-        p.update(&mut f, 0.6, 0, PACE);
+        p.update(&mut f, 0.6, 0, PACE, true);
         assert!(p.waiting());
         p.next(0);
-        p.update(&mut f, 0.0, 0, PACE);
+        p.update(&mut f, 0.0, 0, PACE, true);
         assert!(!p.running);
     }
 }

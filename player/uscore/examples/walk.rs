@@ -24,7 +24,8 @@ fn main() {
         let (mut time, mut lines, mut still, mut choices) = (0.0f32, 0, 0.0f32, 0);
         let mut last = String::new();
         while play.running {
-            play.update(&mut res, 0.05, 1, pace);
+            play.update(&mut res, 0.05, 1, pace, true);
+            play.update_sounds(0.05);
             time += 0.05;
             still += 0.05;
             if play.place() != last {

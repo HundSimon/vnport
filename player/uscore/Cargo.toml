@@ -6,6 +6,7 @@ license = "GPL-3.0-or-later"
 description = "The Unistage engine: scripts, stage and menus, without platform code"
 
 [dependencies]
+vnunity = { path = "../vnunity" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -2,6 +2,7 @@
 //! The Unistage engine without platform code.
 
 pub mod anim;
+pub mod app;
 pub mod play;
 pub mod stage;
 pub mod story;

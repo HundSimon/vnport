@@ -73,6 +73,21 @@ pub fn open_pak(path: Option<&str>) -> Result<Pak, String> {
     }
 }
 
+/// The language the system is set to, such as "en".
+pub fn language() -> Option<String> {
+    // SAFETY: the list is SDL's until it is freed, and each name ends in a zero byte.
+    unsafe {
+        let list = sdl2::sys::SDL_GetPreferredLocales();
+        if list.is_null() {
+            return None;
+        }
+        let first = (*list).language;
+        let name = (!first.is_null()).then(|| std::ffi::CStr::from_ptr(first).to_string_lossy().into_owned());
+        sdl2::sys::SDL_free(list as *mut _);
+        name
+    }
+}
+
 /// The folder for a game's saves. The first part of the path is fixed: it is
 /// where the saves of installed games are.
 pub fn save_dir(id: &str) -> Result<PathBuf, String> {
