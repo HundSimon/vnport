@@ -21,6 +21,9 @@ fn rect(r: IRect) -> Rect {
     Rect::new(r.x, r.y, r.w.max(1) as u32, r.h.max(1) as u32)
 }
 
+/// How much a shadow darkens here.
+const SHADOW: f32 = 0.35;
+
 /// SDL cannot multiply a texture by its own alpha, so the last three are only near.
 fn blend_mode(b: Blend) -> BlendMode {
     match b {
@@ -165,11 +168,13 @@ impl Renderer for Sdl {
             self.canvas.set_blend_mode(blend_mode(blend));
         }
         let premul = !matches!(blend, Blend::Alpha | Blend::Add);
+        // A shadow in its own colour would be paler than what it falls on.
+        let shadow = blend == Blend::Multiply;
         let vertices: Vec<SDL_Vertex> = points
             .iter()
             .map(|p| {
-                let a = p.color[3];
-                let c = |i: usize| ((if premul && a > 0.0 { p.color[i] / a } else { p.color[i] }).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a = if shadow { p.color[3] * SHADOW } else { p.color[3] };
+                let c = |i: usize| ((if shadow { 0.0 } else if premul && a > 0.0 { p.color[i] / a } else { p.color[i] }).clamp(0.0, 1.0) * 255.0).round() as u8;
                 SDL_Vertex {
                     position: SDL_FPoint { x: p.at[0], y: p.at[1] },
                     color: SDL_Color { r: c(0), g: c(1), b: c(2), a: (a.clamp(0.0, 1.0) * 255.0).round() as u8 },
