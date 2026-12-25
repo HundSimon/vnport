@@ -226,7 +226,7 @@ impl Host {
         if s.fullscreen {
             wb.fullscreen_desktop();
         }
-        let r = vnrender::open(wb.build().map_err(|e| e.to_string())?)?;
+        let r = vnrender::open(wb.build().map_err(|e| e.to_string())?, log)?;
         log(&format!("vnplayer: drawing with {}", r.name()));
         video.text_input().stop();
         Ok(Host { r, mixer, events: sdl.event_pump()?, clock: Clock::new(sdl.timer()?), video, size: s.size, fullscreen: s.fullscreen, _sound: sound })
@@ -279,6 +279,9 @@ impl Host {
             _ => None,
         };
         let raw: Vec<Event> = self.events.poll_iter().collect();
+        if raw.iter().any(|e| matches!(e, Event::AppDidEnterForeground { .. })) {
+            self.r.window_replaced();
+        }
         let mut out = Vec::with_capacity(raw.len());
         for ev in raw {
             out.extend(match ev {

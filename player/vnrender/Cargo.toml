@@ -6,4 +6,7 @@ license = "GPL-3.0-or-later"
 description = "2D drawing for vnport's players"
 
 [dependencies]
-sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures"] }
+pollster = "1.0.3"
+raw-window-handle = "0.6"
+sdl2 = { version = "0.37", default-features = false, features = ["unsafe_textures", "raw-window-handle"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "gles", "wgsl"] }

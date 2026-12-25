@@ -4,6 +4,7 @@
 //! Engines and frontends only see `Renderer`. Coordinates are pixels of the
 //! current target, y down; colours are 8-bit sRGB values, blended as they are.
 
+mod gpu;
 mod sdl;
 
 use sdl2::video::Window;
@@ -101,9 +102,43 @@ pub trait Renderer {
     fn read(&mut self) -> Option<(u32, u32, Vec<u8>)>;
     /// Show the window's picture.
     fn present(&mut self);
+    /// Android gives the app a new window when it comes back to the front.
+    fn window_replaced(&mut self) {}
 }
 
-/// The renderer for a window.
-pub fn open(window: Window) -> Result<Box<dyn Renderer>, String> {
+/// Where messages go.
+pub type Log = fn(&str);
+
+/// Android 10. Vulkan drivers from before it are often broken; Flutter draws the same line.
+#[cfg(target_os = "android")]
+const VULKAN_SINCE: i32 = 29;
+
+/// Whether Vulkan is worth a try without being asked for.
+fn trust_vulkan() -> bool {
+    #[cfg(target_os = "android")]
+    // SAFETY: asks for a number.
+    return unsafe { sdl2::sys::SDL_GetAndroidSDKVersion() } >= VULKAN_SINCE;
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+/// The renderer for a window: Vulkan, or else OpenGL ES 3, or else SDL's own.
+/// VNPORT_RENDERER=vulkan, gl or sdl asks for one of them.
+pub fn open(mut window: Window, log: Log) -> Result<Box<dyn Renderer>, String> {
+    use wgpu::Backends;
+    let want = std::env::var("VNPORT_RENDERER").unwrap_or_default();
+    for (name, backend) in [("vulkan", Backends::VULKAN), ("gl", Backends::GL)] {
+        let asked = want == name;
+        if !asked && (!want.is_empty() || (name == "vulkan" && !trust_vulkan())) {
+            continue;
+        }
+        match gpu::Gpu::new(window, backend, asked, log) {
+            Ok(g) => return Ok(Box::new(g)),
+            Err((w, e)) => {
+                log(&format!("no {name}: {e}"));
+                window = w;
+            }
+        }
+    }
     Ok(Box::new(sdl::Sdl::new(window)?))
 }
